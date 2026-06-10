@@ -14,7 +14,7 @@ Writes in LedgerDB are the most expensive operation the system performs. Every `
 ## What this page does not cover
 
 - Auto-fetch latency. The benches disable `AutoSync` because the repos have no remote (`bench/bench_test.go:48`); the cost of `git fetch` before a write is real but workload-dependent and not exercised here.
-- Signing cost. The benches do not sign. See `docs/PERFORMANCE.md` §3 for the cost-by-backend table (SSH 30-60ms, GPG 50-100ms, HSM 100-400ms per signed commit).
+- Signing cost. The benches do not sign. See [Performance Tuning Knobs](Performance-Tuning-Knobs) for the cost-by-backend table (SSH 30-60ms, GPG 50-100ms, HSM 100-400ms per signed commit).
 - Network push latency. Auto-push runs only when `--sync` is enabled and a remote is configured; the benches have neither.
 
 ## `bench/writes_test.go`
@@ -83,9 +83,9 @@ The bench measures the wall-clock cost of all seven steps per iteration. The dom
 
 ## Layout and history mode
 
-Sharded layouts cost more per write on a fresh repository because they materialize more tree objects: three levels instead of one. The per-write cost is bounded (each level rewrites a small tree), but it is measurably higher than the flat path on the first few writes. The crossover comes from collection cardinality, not per-write cost: at low document counts the flat tree is cheap to rewrite because it has few entries; at high document counts the flat tree becomes a large blob that is rewritten on every commit, and the per-write cost balloons. The `docs/PERFORMANCE.md` §1 guidance of "use flat below 10k docs, sharded above" captures this empirically; the bench validates the *shape* of the curve, not a hard threshold.
+Sharded layouts cost more per write on a fresh repository because they materialize more tree objects: three levels instead of one. The per-write cost is bounded (each level rewrites a small tree), but it is measurably higher than the flat path on the first few writes. The crossover comes from collection cardinality, not per-write cost: at low document counts the flat tree is cheap to rewrite because it has few entries; at high document counts the flat tree becomes a large blob that is rewritten on every commit, and the per-write cost balloons. The empirical guidance ("use flat below 10k docs, sharded above" — see [Performance Tuning Knobs](Performance-Tuning-Knobs)) captures the crossover; the bench validates the *shape* of the curve, not a hard threshold.
 
-History mode flips a different lever. `append` mode (`internal/domain/config.go:42`) creates a new commit for every write that references its parent, building a chain. `amend` mode rewrites the head commit so only the latest state is reachable from `refs/heads/main`. The amend path saves on storage growth (older commits become unreachable and are eventually collected by `git gc`) and reduces `git log` walking cost for downstream consumers, but it does the same amount of object-store work per write — the savings show up in the long-tail GC cost and the integrity-verify cost (`docs/PERFORMANCE.md` §2), not in the per-iteration bench number.
+History mode flips a different lever. `append` mode (`internal/domain/config.go:42`) creates a new commit for every write that references its parent, building a chain. `amend` mode rewrites the head commit so only the latest state is reachable from `refs/heads/main`. The amend path saves on storage growth (older commits become unreachable and are eventually collected by `git gc`) and reduces `git log` walking cost for downstream consumers, but it does the same amount of object-store work per write — the savings show up in the long-tail GC cost and the integrity-verify cost (`integrity verify` walks the tree only in amend mode, vs the full commit chain in append mode), not in the per-iteration bench number.
 
 The bench prints both modes' numbers as sub-benchmarks so the operator can compare directly. The expectation is that `append` and `amend` are within a few percent of each other on per-write cost; the divergence is in the steady-state storage profile, not the per-write hot path.
 
@@ -129,7 +129,7 @@ The operational takeaways:
 - A single-writer workload is uncontended. CAS retries are irrelevant.
 - Concurrent writers against disjoint documents pay CAS-ref contention only. The retry budget absorbs realistic contention up to several dozen writers; beyond that, surfacing `ErrHeadChanged` to the application is normal and the application should retry at its own layer.
 - Concurrent writers against the same document fail fast: the parent-hash check rejects most attempts before the CAS loop runs, and the application sees `ErrHeadChanged` quickly. This is correct — two writers cannot both legitimately produce a patch from the same parent state.
-- Raising `casMaxRetries` to 10 (a compile-time change) increases the contention budget at the cost of longer worst-case latency. The `docs/PERFORMANCE.md` §6 guidance is that a retry count of 10 with the same base delay absorbs realistic ingestion bursts.
+- Raising `casMaxRetries` to 10 (a compile-time change) increases the contention budget at the cost of longer worst-case latency. The guidance on [Performance Tuning Knobs](Performance-Tuning-Knobs) is that a retry count of 10 with the same base delay absorbs realistic ingestion bursts.
 
 ## `--sync=false` and the write hot path
 
@@ -153,7 +153,7 @@ In `amend` mode, every write rewrites the head commit. The chain stays short (on
 
 - `git log` walking cost on downstream consumers (constant rather than linear).
 - Storage growth (bounded by the current document set rather than the full history).
-- Integrity verify cost (walks the tree only, not the chain — see `docs/PERFORMANCE.md` §2).
+- Integrity verify cost (walks the tree only, not the chain — append-mode verify is O(commits), amend-mode verify is O(documents)).
 - Replica catch-up cost (one fast-forward rather than N commits to apply).
 
 The cost is that the audit trail is destroyed. For regulated workloads this is unacceptable; for cache-like or scratchpad collections it is the right tradeoff. The setting is per-collection at creation time (`ledgerdb collection create --history amend`) and is recorded in the manifest at `internal/domain/manifest.go:12`.
@@ -162,7 +162,7 @@ The cost is that the audit trail is destroyed. For regulated workloads this is u
 
 The benches print `ns/op`, `B/op`, and `allocs/op` per iteration. Converting to "X writes per second" requires multiplying by the goroutine count and accounting for the cost of the bench harness itself (the spinner, the temp-dir setup, the SDK client lifecycle). The harness is not currently tuned for that — `setupRepo` runs inside each benchmark invocation, the temp-dir is on whatever filesystem `b.TempDir()` resolves to, and there is no pinned-CPU or fixed-frequency posture.
 
-Where `docs/PERFORMANCE.md` cites concrete numbers, this page references them with a citation rather than restating them. The signing-cost table at `docs/PERFORMANCE.md` §3 is the canonical reference for the per-commit signing overhead under SSH/GPG/HSM. Everything else is "run the bench on your hardware."
+Where concrete numbers exist (notably the signing-cost table under [Performance Tuning Knobs](Performance-Tuning-Knobs): SSH 30-60ms, GPG 50-100ms, HSM 100-400ms per signed commit), this page references them rather than restating them. Everything else is "run the bench on your hardware."
 
 The path to published numbers is Epic [#8](https://github.com/osvaldoandrade/ledgerdb/issues/8). Until that lands, the bench harness is reproducible methodology, not a leaderboard.
 
@@ -177,4 +177,4 @@ The path to published numbers is Epic [#8](https://github.com/osvaldoandrade/led
 - `internal/infra/gitrepo/tx_store.go` — the CAS loop and the retry budget.
 - `internal/infra/gitrepo/tx_store_bench_test.go` — backoff schedule micro-benches.
 - `internal/infra/gitrepo/tx_store_concurrency_test.go` — the CAS retry ramp test and `BenchmarkCASContention`.
-- `docs/PERFORMANCE.md` §3 (signing cost), §6 (CAS retry tuning).
+- [Performance Tuning Knobs](Performance-Tuning-Knobs) — signing-cost table and CAS retry mitigations.

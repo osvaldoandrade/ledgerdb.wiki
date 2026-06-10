@@ -125,7 +125,7 @@ The reported `ns/op` is therefore the cost of applying 200 commits to a fresh SQ
 
 To characterize larger histories, edit `syncCommitCount` or fork the bench. The expectation is roughly linear scaling — the per-tx work is bounded and the SQLite transaction commit cost amortizes well when `--batch-commits` is set higher than 1. The default `--batch-commits=1` (`commands.go:582`) is conservative; raising it to 64 or 256 amortizes the SQLite fsync across more applied transactions, which is the most common catch-up tuning lever (see [Performance Tuning Knobs](Performance-Tuning-Knobs)).
 
-The end-to-end story: a fresh replica needs to catch up the full history from upstream before queries return correct results. For a repository with hundreds of thousands of commits, that is minutes to hours. Two tools shorten the window: `maintenance snapshot` (collapses the patch chain so the catch-up starts from a snapshot rather than the full history, see `docs/PERFORMANCE.md` §5) and `index watch --fast` (relaxes SQLite durability during catch-up, see below).
+The end-to-end story: a fresh replica needs to catch up the full history from upstream before queries return correct results. For a repository with hundreds of thousands of commits, that is minutes to hours. Two tools shorten the window: `maintenance snapshot` (collapses the patch chain so the catch-up starts from a snapshot rather than the full history — see the Snapshot policy section on [Performance Tuning Knobs](Performance-Tuning-Knobs)) and `index watch --fast` (relaxes SQLite durability during catch-up, see below).
 
 ## `--fast` and `--mode`
 
@@ -171,4 +171,4 @@ The decision lives one level above LedgerDB: does the application need filter/ag
 - `bench/sync_test.go` — sidecar catch-up benches.
 - `internal/app/index/service.go` — the sync loop, the state vs history strategies, and the index materialization path.
 - `internal/infra/sqliteindex/` — the sidecar implementation and `OpenWithOptions{Fast: true}`.
-- `docs/PERFORMANCE.md` §4 (sync interval tuning), §5 (snapshot threshold).
+- [Performance Tuning Knobs](Performance-Tuning-Knobs) — sync interval tuning and snapshot policy.

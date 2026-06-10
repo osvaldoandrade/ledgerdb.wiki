@@ -17,7 +17,7 @@ The implementation is `internal/app/index/audit.go`. It was added in commit 7179
 
 - Per-document audit of *reads*. The file records mutating tx applies only; queries against the sidecar are not in scope.
 - Cross-replica reconciliation. Each replica writes its own audit file; correlating two replicas is the reader's job and is straightforward because `tx_id` is a content-addressed identifier shared across replicas.
-- Tamper-evidence beyond what the underlying filesystem provides. The audit file is plain JSON Lines and is not signed; tamper-evidence in LedgerDB sits in the Git commit-and-signature chain, not in this file. See `docs/06_INTEGRITY.md` for the integrity story.
+- Tamper-evidence beyond what the underlying filesystem provides. The audit file is plain JSON Lines and is not signed; tamper-evidence in LedgerDB sits in the Git commit-and-signature chain, not in this file. See [Integrity and Verification](Concepts-Integrity-And-Verification) for the integrity story.
 
 ## Opt-in: `--audit-log`
 
@@ -151,4 +151,4 @@ The audit logger is independent of the structured-log level. Even with `--log-le
 - `internal/app/index/audit.go` — the writer, the schema, the flush loop, and the `CombinedObserver` fan-out.
 - `internal/app/index/ports.go` — the `Observer` interface that `AuditLogger` implements.
 - `internal/cli/commands.go` (lines 504-531) — the CLI wiring that constructs the audit logger and composes it with metrics.
-- `docs/06_INTEGRITY.md` — the broader integrity story that the audit log complements.
+- [Integrity and Verification](Concepts-Integrity-And-Verification) — the broader integrity story that the audit log complements.

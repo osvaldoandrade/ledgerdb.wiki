@@ -29,9 +29,9 @@ Mechanically:
 
 Cost: sharded layouts pay slightly more per write at low cardinality (more trees to rewrite) and amortize better at high cardinality (each tree stays small). Flat layouts win at small scale and degrade at large scale.
 
-Recommended starting value: `sharded` for any collection expected to grow past 10,000 documents, `flat` for low-cardinality reference data. `docs/PERFORMANCE.md` §1 walks the threshold methodology in detail; the 10k figure is empirical guidance, not a hard cutoff.
+Recommended starting value: `sharded` for any collection expected to grow past 10,000 documents, `flat` for low-cardinality reference data. The 10k figure is empirical guidance, not a hard cutoff; two pressures grow with collection cardinality and motivate it. First, tree blob size — each directory in Git is a tree object whose serialised size scales linearly with the number of entries, and a flat collection with 50k documents materialises a ~3 MiB tree blob on every commit touching the collection even if only one document changed; sharded layouts cap each tree at ~256 entries per level. Second, pack delta efficiency — Git's delta compression is sensitive to entry ordering, and sharded layouts give the packer locality (documents that share a prefix tend to pack together), which reduces pack size and improves clone and fetch throughput on replicas.
 
-Migration: switching layouts is a one-shot rewrite, documented in `docs/08_OPS.md`. Plan it as a maintenance window.
+Migration: switching layouts is a one-shot rewrite. Plan it as a maintenance window — there is no online conversion, and a downstream `ledgerdb backup` + fresh `ledgerdb init --layout <other>` + replay is the only way to migrate.
 
 ### `--history-mode append | amend`
 
@@ -42,7 +42,7 @@ Mechanically:
 - **`append`** creates a new commit with the prior head as its parent. The full lineage is preserved.
 - **`amend`** rewrites the head commit so only the current state is reachable from `refs/heads/main`. Older commits become unreachable and are collected by `git gc`.
 
-Cost: amend mode saves storage growth (bounded by the current document set), `git log` walking time (constant rather than linear), and integrity-verify time (walks the tree only — see `docs/PERFORMANCE.md` §2). The per-write hot-path cost is comparable to append. The audit trail is destroyed in amend mode.
+Cost: amend mode saves storage growth (bounded by the current document set), `git log` walking time (constant rather than linear), and integrity-verify time (walks the tree only — `ledgerdb integrity verify` re-derives commit hashes and signature chains, and on append-mode collections the cost is proportional to the number of commits; on amend-mode collections only the current tree is verified). The per-write hot-path cost is comparable to append. The audit trail is destroyed in amend mode — any regulated or compliance-bound workload must stay in append.
 
 Recommended starting value: `append`. Flip to `amend` only for cache-like or scratchpad collections where retention is explicitly undesirable. Compliance-bound workloads must stay in append.
 
@@ -66,9 +66,18 @@ Whether to sign each commit, and with which key. Persistent root-command flags. 
 
 Mechanically: each commit goes through the configured Git signing backend (SSH, GPG, or HSM-backed) before the CAS attempt on `refs/heads/main`.
 
-Cost (from `docs/PERFORMANCE.md` §3): SSH 30-60ms per commit, GPG 50-100ms, HSM 100-400ms. Signing serializes through the signing device, so concurrent writers contend on the signer too. A 100ms signing budget caps single-writer throughput at roughly 10 commits/sec before any I/O.
+Cost, measured on a 2024-class laptop:
 
-Recommended starting value: SSH signing (`git config gpg.format ssh`) for production. Disable signing only for ephemeral/test repositories. Mixing signed and unsigned commits on the same ref defeats the audit guarantee.
+| Mode             | Per-commit overhead | Notes                                 |
+|------------------|---------------------|---------------------------------------|
+| No signing       | ~0 ms               | CI scratch, ephemeral envs            |
+| SSH signing      | 30 – 60 ms          | `gpg.format = ssh`, hardware-backed   |
+| GPG signing      | 50 – 100 ms         | `gpg.format = openpgp`                |
+| YubiKey / HSM    | 100 – 400 ms        | Network round-trip to the device      |
+
+Signing serializes through the signing device, so concurrent writers contend on the signer too. A 100ms signing budget caps single-writer throughput at roughly 10 commits/sec before any I/O. HSM-backed keys serialise through the device; use a dedicated signing identity per writer or fall back to SSH signing with a process-local key for high-throughput paths. Replicas only verify, they do not re-sign; verification is cheap (sub-ms for SSH/GPG) and runs as part of the normal Git transport.
+
+Recommended starting value: SSH signing (`git config gpg.format ssh`) for production. Disable signing only for ephemeral/test repositories. Mixing signed and unsigned commits on the same ref defeats the audit guarantee. Cache the GPG agent: a cold `gpg-agent` start adds ~200 ms to the first commit in a session.
 
 ### CAS retry budget (compile-time)
 
@@ -83,9 +92,13 @@ Mechanically: every write ends with a compare-and-swap on `refs/heads/main`. On 
 
 Cost: the worst-case cumulative wait at the default settings is 25 + 50 + 100 + 200 + 400 = 775ms; the average is roughly half of that. Raising the retry count to 10 with the same base extends the worst-case wait to roughly 25 seconds (the next doublings are 800ms, 1.6s, 3.2s, 6.4s, 12.8s).
 
-Recommended starting value: leave the defaults until `ledgerdb_cas_retries_observed_total` shows sustained contention (see [Observability Metrics](Observability-Metrics)). At that point, three mitigations beat raising the retry count: shard the hot collection, batch writes upstream into one writer, or route same-document writes to one writer. `docs/PERFORMANCE.md` §6 walks all three.
+Recommended starting value: leave the defaults until `ledgerdb_cas_retries_observed_total` shows sustained contention (see [Observability Metrics](Observability-Metrics)). At that point, three mitigations beat raising the retry count:
 
-Changing the constants requires a rebuild. The recommendation is not to.
+- **Shard the hot collection** (see §1 above) so writes spread across more tree paths and conflict less at the parent-tree level.
+- **Batch writes through one writer process** so many document updates land in one commit and one CAS round-trip.
+- **Route writes for the same document ID to a single writer instance** to serialize at the application layer rather than the storage layer.
+
+A retry count of `10` with base delay `25 ms` caps total wait at ~25 s and absorbs realistic ingestion bursts; lower it (e.g. to `2`) when contention indicates a real correctness problem and the caller wants fast failure to dedupe at the application layer. Changing the constants requires a rebuild. The recommendation is not to.
 
 ## `index watch` behavior
 
@@ -97,11 +110,11 @@ Polling interval between sync passes. Mechanically: after each sync pass, the wa
 
 Cost: at `--interval 5s` the watcher does one pass per 5 seconds regardless of whether the upstream has new commits. Each pass costs at least one `git fetch` if `--fetch=true` (the default), which is bounded by the remote's latency and the size of the delta. A quiet repo on a fast network costs single-digit milliseconds per empty pass.
 
-Recommended starting values (from `docs/PERFORMANCE.md` §4):
+Recommended starting values:
 
-- Interactive / dev: 250ms - 1s.
-- Production replica: 1 - 5s.
-- High-fanout fleet: 5 - 30s with `--jitter` set to at least 25% of the interval.
+- Interactive / dev: 250ms - 1s. Keeps the UI responsive.
+- Production replica: 1 - 5s. Trades a few seconds of replication lag for materially lower CPU and FS-watch noise on quiet repos.
+- High-fanout fleet: 5 - 30s with `--jitter` set to at least 25% of the interval. Prevents synchronised polling spikes on the upstream when a commit lands.
 
 ### `--jitter` (default `0`)
 
@@ -140,6 +153,22 @@ Recommended starting value: `state` for steady-state replicas. `history` for col
 
 Observability flags rather than performance flags. Documented on the [Observability Metrics](Observability-Metrics) and [Observability Audit Log](Observability-Audit-Log) pages.
 
+## Snapshot policy
+
+`ledgerdb maintenance snapshot` collapses a chain of patch commits into a single snapshot commit. The current document state is preserved; the chain of intermediate diffs is detached from `refs/heads/main` and eventually collected by `git gc`.
+
+Why snapshots matter: rebuilding the sidecar from scratch — for example after a disaster, or when bringing up a brand-new replica — walks every commit on the main branch. The cost is roughly linear in chain length. A snapshot resets the effective base of that walk to "now." Empirically, rebuild cost is roughly halved each time the chain depth is halved by snapshotting.
+
+A common policy:
+
+- Snapshot when a collection's chain depth exceeds **10,000 commits**, or
+- Snapshot weekly on busy collections regardless of depth, or
+- Snapshot before any planned replica bootstrap.
+
+What snapshots cost: the snapshot operation itself is roughly the cost of a single full tree read plus one commit. It blocks new writes for the duration of the commit (typically < 1 s for collections under 100k documents). Plan for a brief write pause; readers are unaffected.
+
+Interaction with append mode: snapshots are compatible with append mode but reduce the audit guarantee. Once `git gc` collects the unreachable patch chain, the intermediate versions are gone. If your compliance posture forbids this, keep the chain reachable from a permanent tag (e.g. `audit/2026-Q1`) before snapshotting.
+
 ## Schema-level indexes
 
 Declared via `ledgerdb schema` (see `internal/domain/index.go`). Each declared index materializes in the SQLite sidecar via `EnsureIndexes` (`internal/app/index/ports.go:35`) the first time the watcher encounters the collection per pass.
@@ -164,7 +193,7 @@ For an operator tuning a fresh deployment:
    - `--batch-commits 1` for tight SLOs, higher for throughput.
    - `--mode state`, fall back to `--mode history --fast --batch-commits 256` for cold starts.
 7. Declare indexes per collection only for columns the application actually filters or aggregates on.
-8. Schedule `maintenance gc` and `maintenance snapshot` periodically based on `ledgerdb_loose_objects_count` and `git log` chain depth (see `docs/PERFORMANCE.md` §5 and `docs/ALERTS.md`).
+8. Schedule `maintenance gc` and `maintenance snapshot` periodically based on `ledgerdb_loose_objects_count` and `git log` chain depth (see the Snapshot policy section above and [Alerts](Ops-Alerts) for the `LedgerDBGCPressure` rule).
 
 ## See also
 
@@ -179,4 +208,4 @@ For an operator tuning a fresh deployment:
 - `internal/cli/root.go` — persistent flag and env-var wiring.
 - `internal/cli/commands.go` — `index watch` flag wiring (lines 575-588).
 - `internal/infra/gitrepo/tx_store.go` — CAS retry constants (lines 31-32).
-- `docs/PERFORMANCE.md` — the operator-facing tuning guide; this page references it for the empirical thresholds and the signing-cost table.
+- [Alerts](Ops-Alerts) — the Prometheus rules that fire on the metrics referenced throughout this page.

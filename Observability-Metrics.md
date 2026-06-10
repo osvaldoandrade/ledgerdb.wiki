@@ -2,7 +2,7 @@
 
 Metrics are the quantitative pillar in LedgerDB. Where logs tell you what one sync pass did and the audit log tells you which transactions actually committed, metrics tell you how many transactions per second the replica is keeping up with, how far behind upstream it is, how often a sync pass fails, how long a sync pass takes, and how often the CAS loop in the underlying gitrepo store has to retry. They are emitted by exactly one command — `ledgerdb index watch` — and they are emitted only when the operator opts in.
 
-This page documents the five collectors defined in `internal/app/index/metrics.go`, the labels they carry, the rationale for the counter/gauge/histogram choices, the loopback-only-by-default bind policy, how to enable scraping, and how the dashboard at `dashboards/grafana/ledgerdb-watch.json` and the alerts in `docs/ALERTS.md` consume them.
+This page documents the five collectors defined in `internal/app/index/metrics.go`, the labels they carry, the rationale for the counter/gauge/histogram choices, the loopback-only-by-default bind policy, how to enable scraping, and how the dashboard at `dashboards/grafana/ledgerdb-watch.json` and the alerts in [Alerts](Ops-Alerts) consume them.
 
 ## What this page covers
 
@@ -11,7 +11,7 @@ This page documents the five collectors defined in `internal/app/index/metrics.g
 - The private-registry choice and why the metrics layer does not touch the Prometheus default registry.
 - The label cardinality discipline (`collection` plus a small bucketed `reason`).
 - The relationship between `OnTxApplied`, `OnSyncError`, `OnSyncDuration`, and `OnReplicationFetch` callbacks and the collectors they drive.
-- How to scrape these series and what the alerts in `docs/ALERTS.md` express against them.
+- How to scrape these series and what the alerts in [Alerts](Ops-Alerts) express against them.
 
 ## What this page does not cover
 
@@ -86,7 +86,7 @@ ledgerdb_sync_errors_total{collection="_",reason="fetch_unavailable"} 1
 
 Defined at `metrics.go:51-57`. Labelled by `collection` and `reason`. The `reason` is produced by `classifyErr` in `internal/app/index/service.go:95-116`, which buckets known sentinel errors (`ErrCommitNotFound`, `ErrFetchUnavailable`, `ErrMissingDocument`, `ErrPatchUnsupported`, `ErrStateUnavailable`, `ErrMergeCommitUnsupported`, `context.Canceled`/`context.DeadlineExceeded`) into eight low-cardinality strings, with everything else bucketed as `other`. Empty values for both labels are normalized to `_` (`metrics.go:101-109`) so the metric is always present in the exposition.
 
-The deliberate cardinality cap is the point. A naive implementation that used the raw `err.Error()` as the label would explode the time-series count under any failure mode that varies a path or an offset in the error message. The bucketing is what makes the rule `rate(ledgerdb_sync_errors_total[5m]) > 0.1` (the `LedgerDBSyncErrorRateHigh` alert in `docs/ALERTS.md`) safe to deploy on a shared Prometheus.
+The deliberate cardinality cap is the point. A naive implementation that used the raw `err.Error()` as the label would explode the time-series count under any failure mode that varies a path or an offset in the error message. The bucketing is what makes the rule `rate(ledgerdb_sync_errors_total[5m]) > 0.1` (the `LedgerDBSyncErrorRateHigh` alert in [Alerts](Ops-Alerts)) safe to deploy on a shared Prometheus.
 
 The increment is called from `SyncService.Sync` (`service.go:54-60`) on the *first* error returned from `syncInternal`, not per failed tx. That keeps the rate proportional to sync passes, not to retry storms — under sustained failure the counter advances once per polling interval (`--interval`, default 5s) regardless of how many internal tx-level errors lurk underneath.
 
@@ -117,7 +117,7 @@ func (m *Metrics) OnReplicationFetch(commitsObserved int) {
 
 When a fetch brought in new commits, the lag resets to zero. When a fetch brought in nothing, the lag advances monotonically since the last productive fetch. On a quiet repository this means the gauge grows linearly with wall time until either the upstream produces a new commit or somebody concludes from the trend that something is wrong.
 
-The signal is intentionally noisy on its own — a one-minute lag on a repo that gets one commit per hour is normal — which is why the `LedgerDBReplicationLagHigh` alert in `docs/ALERTS.md` uses `> 60` with `for: 5m`. The combination filters out the legitimate quiet-repo case and surfaces the actual stalled-watcher case.
+The signal is intentionally noisy on its own — a one-minute lag on a repo that gets one commit per hour is normal — which is why the `LedgerDBReplicationLagHigh` alert in [Alerts](Ops-Alerts) uses `> 60` with `for: 5m`. The combination filters out the legitimate quiet-repo case and surfaces the actual stalled-watcher case.
 
 ### `ledgerdb_index_sync_duration_seconds`
 
@@ -149,7 +149,7 @@ ledgerdb_cas_retries_observed_total 0
 
 Defined at `metrics.go:67-70`. Unlabelled. The "observed" qualifier in the name is load-bearing: the counter is incremented only if the watcher's own write paths trigger CAS retries, and the index-watch loop primarily reads. Writers (the `put`/`patch`/`delete` CLI commands) drive CAS retries against `refs/heads/main` through `internal/infra/gitrepo/tx_store.go` (the `casRetryHook` at line 38), but those are short-lived processes without a metrics endpoint of their own.
 
-In practice this counter reflects the watcher's incidental write traffic (state-tree updates, sidecar reset commits) and stays near zero on read-only replicas. The alert in `docs/ALERTS.md` named `LedgerDBCASContention` references `ledgerdb_cas_retries_total`, which is a planned aggregation across writer processes; the observed counter is a precursor and a partial view. Operators who want a true cluster-wide CAS retry rate need a writer-side metrics endpoint, which is not present in v0.2.x.
+In practice this counter reflects the watcher's incidental write traffic (state-tree updates, sidecar reset commits) and stays near zero on read-only replicas. The alert in [Alerts](Ops-Alerts) named `LedgerDBCASContention` references `ledgerdb_cas_retries_total`, which is a planned aggregation across writer processes; the observed counter is a precursor and a partial view. Operators who want a true cluster-wide CAS retry rate need a writer-side metrics endpoint, which is not present in v0.2.x.
 
 ## Scraping configuration
 
@@ -166,7 +166,7 @@ scrape_configs:
 
 For a fleet of replicas, the conventional pattern is one target per host, each running `ledgerdb index watch --metrics-addr 127.0.0.1:9090` with the Prometheus scraper either co-located on each host (pulling from loopback) or sitting on a control-plane host with `--metrics-allow-public` enabled on the watchers and a firewall constraining the source IP.
 
-A 15-second scrape interval is the default in `docs/ALERTS.md` and the right starting value. The metrics surface is small enough that scraping every 5 seconds is also fine; the `for:` clauses on the alerts in `docs/ALERTS.md` are sized to absorb the resulting jitter.
+A 15-second scrape interval is the default in [Alerts](Ops-Alerts) and the right starting value. The metrics surface is small enough that scraping every 5 seconds is also fine; the `for:` clauses on the alerts in [Alerts](Ops-Alerts) are sized to absorb the resulting jitter.
 
 The Grafana dashboard ships at `dashboards/grafana/ledgerdb-watch.json` and is keyed to the metric names above. It surfaces transactions-applied throughput, replication lag, sync error rate, sync duration percentiles, the CAS retry counter, and the standard `up{job="ledgerdb-watch"}` liveness probe. Each panel includes a description that names the source metric so dashboard-to-source-code navigation is one click.
 
@@ -180,7 +180,7 @@ If a particular deployment has a small enough collection count that per-collecti
 
 ## Alerts
 
-The cookbook in `docs/ALERTS.md` defines six alert rules keyed to the metrics above:
+The cookbook in [Alerts](Ops-Alerts) defines six alert rules keyed to the metrics above:
 
 - `LedgerDBReplicationLagHigh` — `ledgerdb_replication_lag_seconds > 60` for 5 minutes.
 - `LedgerDBSyncErrorRateHigh` — `rate(ledgerdb_sync_errors_total[5m]) > 0.1` for 5 minutes.
@@ -200,5 +200,5 @@ The cookbook is the operator-facing companion to this page; this page is the sou
 - `internal/app/index/metrics.go` — collector definitions and the loopback bind policy.
 - `internal/app/index/service.go` — the `Observer` call sites that drive the counters.
 - `internal/cli/commands.go` — the `--metrics-addr` flag and the `RunServer` wiring.
-- `docs/ALERTS.md` — the Prometheus alerting cookbook.
+- [Alerts](Ops-Alerts) — the Prometheus alerting cookbook.
 - `dashboards/grafana/ledgerdb-watch.json` — the reference Grafana dashboard.

@@ -24,6 +24,7 @@
 - [Go SDK](SDK-Go-SDK)
 - [TypeScript SDK](SDK-TypeScript-SDK)
 - [REPL and Query Explain](SDK-REPL-And-Query-Explain)
+- [Language Roadmap](SDK-Language-Roadmap)
 
 ## LedgerDB IO
 - [Overview](IO-Overview)
@@ -46,3 +47,13 @@
 - [Read and Query](Performance-Read-And-Query)
 - [Tuning Knobs](Performance-Tuning-Knobs)
 - [Bench Harness](Performance-Bench-Harness)
+
+## Operations
+- [PITR](Ops-PITR)
+- [Replication and HA](Ops-Replication-HA)
+- [Alerts](Ops-Alerts)
+- [Blobs](Ops-Blobs)
+
+## Stability
+- [v1.0 Contract](Stability-V1)
+- [Deprecation Policy](Stability-Deprecation)

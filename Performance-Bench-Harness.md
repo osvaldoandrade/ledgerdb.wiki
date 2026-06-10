@@ -255,4 +255,3 @@ If `BenchmarkCASContention` reports zero retries even at high `-cpu` values, the
 - `bench/writes_test.go`, `bench/reads_test.go`, `bench/snapshot_test.go`, `bench/sync_test.go` — the four bench surfaces.
 - `internal/infra/gitrepo/tx_store_bench_test.go` — backoff micro-benches.
 - `internal/infra/gitrepo/tx_store_concurrency_test.go` — CAS contention bench and ramp test.
-- `docs/PERFORMANCE.md` §7 — the operator-facing benchmark methodology guidance.

@@ -41,7 +41,7 @@ Structured logging is always on because the cost of emitting an info line throug
 
 ## A worked example: the sidecar fell behind
 
-The Prometheus alert `LedgerDBReplicationLagHigh` (documented in `docs/ALERTS.md`) fires because `ledgerdb_replication_lag_seconds` has been above 60 for five minutes on `replica-3`. The investigation walks all three pillars in turn.
+The Prometheus alert `LedgerDBReplicationLagHigh` (documented on [Alerts](Ops-Alerts)) fires because `ledgerdb_replication_lag_seconds` has been above 60 for five minutes on `replica-3`. The investigation walks all three pillars in turn.
 
 The operator opens the Grafana dashboard at `dashboards/grafana/ledgerdb-watch.json` and confirms the lag is real. The same dashboard graphs `rate(ledgerdb_tx_applied_total[5m])` and the operator notices the apply rate has dropped to roughly zero in the same window. So the sidecar is not catching up because the watcher is not applying anything. Two hypotheses: either the upstream has no new commits (a benign case the alert should not have fired on, but worth ruling out), or the watcher is hitting an error every pass.
 
@@ -65,6 +65,6 @@ The throughline is composition. None of the pillars is sufficient alone — a me
 - [Observability Metrics](Observability-Metrics)
 - [Observability Audit Log](Observability-Audit-Log)
 - [Performance Overview](Performance-Overview)
-- `docs/ALERTS.md` — the Prometheus alerting cookbook keyed to the metric names this section documents.
-- `docs/PERFORMANCE.md` — operational tuning guidance for `index watch`.
+- [Alerts](Ops-Alerts) — the Prometheus alerting cookbook keyed to the metric names this section documents.
+- [Performance Tuning Knobs](Performance-Tuning-Knobs) — operational tuning guidance for `index watch`.
 - `dashboards/grafana/ledgerdb-watch.json` — the reference Grafana dashboard that consumes the metric series.

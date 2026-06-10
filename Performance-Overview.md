@@ -14,7 +14,7 @@ This section frames how to reason about LedgerDB's performance, names the bench 
 
 ## What this page does not cover
 
-- Marketing numbers. The bench harness under `bench/` is a Go testing-package benchmark, and it does not currently print absolute throughput figures of the form "X ops/sec on hardware Y." The Go benchmark output is `ns/op` plus `B/op` plus `allocs/op`; converting to throughput is up to the reader. Where existing documentation (`docs/PERFORMANCE.md`) cites real numbers, this section quotes them with the citation; everything else is left to the reader's own run.
+- Marketing numbers. The bench harness under `bench/` is a Go testing-package benchmark, and it does not currently print absolute throughput figures of the form "X ops/sec on hardware Y." The Go benchmark output is `ns/op` plus `B/op` plus `allocs/op`; converting to throughput is up to the reader. Where concrete numbers exist — notably the signing-cost table on [Performance Tuning Knobs](Performance-Tuning-Knobs) — this section quotes them with the citation; everything else is left to the reader's own run.
 - Cluster-mode performance. LedgerDB is a single-process system with a Git remote for replication; there is no internal RAFT, no internal sharding, no replication-protocol cost to quantify. Cross-replica behavior is the cost of `git fetch` plus the cost of `index watch` applying the fetched commits.
 - Latency distributions for production workloads. The benchmarks produce per-iteration timings; converting to p50/p99 for a real workload requires a separate harness, which is not present today.
 
@@ -22,7 +22,7 @@ This section frames how to reason about LedgerDB's performance, names the bench 
 
 Four operations dominate the wall-clock budget for a LedgerDB deployment.
 
-**Write (`put`, `patch`, `delete`).** Each write pays for: (1) canonicalizing the new document payload (`internal/infra/canonicaljson`), (2) encoding a transaction record with `internal/infra/txv3` (protobuf), (3) writing the transaction blob to the Git object store, (4) updating the per-document stream tree, (5) writing a new commit object referencing the parent, (6) optionally signing the commit (cost depends on the signing backend; SSH adds 30-60ms, GPG 50-100ms, HSM 100-400ms per `docs/PERFORMANCE.md` §3), (7) compare-and-swap on `refs/heads/main` (`internal/infra/gitrepo/tx_store.go` with `casMaxRetries = 5` and `casBackoffBase = 25 * time.Millisecond` at lines 31-32), and (8) optionally auto-pushing to the remote when `--sync` is true.
+**Write (`put`, `patch`, `delete`).** Each write pays for: (1) canonicalizing the new document payload (`internal/infra/canonicaljson`), (2) encoding a transaction record with `internal/infra/txv3` (protobuf), (3) writing the transaction blob to the Git object store, (4) updating the per-document stream tree, (5) writing a new commit object referencing the parent, (6) optionally signing the commit (cost depends on the signing backend; SSH adds 30-60ms, GPG 50-100ms, HSM 100-400ms per the signing-cost table on [Performance Tuning Knobs](Performance-Tuning-Knobs)), (7) compare-and-swap on `refs/heads/main` (`internal/infra/gitrepo/tx_store.go` with `casMaxRetries = 5` and `casBackoffBase = 25 * time.Millisecond` at lines 31-32), and (8) optionally auto-pushing to the remote when `--sync` is true.
 
 A single uncontested write on a workstation-class NVMe disk with no signing typically completes in single-digit to low-double-digit milliseconds. The largest fixed cost in production is commit signing; the largest variable cost is auto-push (one network round-trip plus the remote's processing time). Under concurrent writers, CAS retries dominate: the retry schedule (25ms → 50ms → 100ms → 200ms → 400ms with full jitter, see `jitteredBackoff` at `internal/infra/gitrepo/tx_store.go:276`) bounds the worst-case wait at roughly 775ms before surfacing `ErrHeadChanged` to the caller.
 
@@ -38,7 +38,7 @@ The single most operationally consequential property of LedgerDB's write path is
 
 For a single-writer workload, CAS retries do not happen. For two writers occasionally touching disjoint collections, they happen rarely. For two writers fighting over the same document, they happen on every concurrent attempt — and the retry budget is exhausted in under a second of wall time. The test at `internal/infra/gitrepo/tx_store_concurrency_test.go::TestCASRetryDistribution_Ramp` exercises the exact distribution: with one writer the retry count is zero; with sixteen or more writers some retries appear on either path; with a "hot document" (multiple writers patching the same `doc_id`) the parent-hash check rejects most attempts before the CAS loop runs, surfacing `domain.ErrHeadChanged` faster than the CAS retry path would.
 
-The mitigation set is documented in `docs/PERFORMANCE.md` §6: shard the collection so writers spread across more tree paths, batch upstream into one writer process that serializes at the application layer, or raise the retry budget (a compile-time constant at `tx_store.go:31-32`). The right answer depends on whether contention is a real correctness signal (two writers should not both be authoring the same document) or an incidental scaling pain (many writers, naturally disjoint, occasionally racing on the ref).
+The mitigation set is documented on [Performance Tuning Knobs](Performance-Tuning-Knobs): shard the collection so writers spread across more tree paths, batch upstream into one writer process that serializes at the application layer, or raise the retry budget (a compile-time constant at `tx_store.go:31-32`). The right answer depends on whether contention is a real correctness signal (two writers should not both be authoring the same document) or an incidental scaling pain (many writers, naturally disjoint, occasionally racing on the ref).
 
 ## What the benches exercise
 
@@ -66,13 +66,13 @@ Every knob that has been observed to move LedgerDB's performance is documented o
 - `index watch --batch-commits N` — SQLite transactions per sync pass. See [Performance Tuning Knobs](Performance-Tuning-Knobs) and [Performance Read And Query](Performance-Read-And-Query).
 - `index watch --fast` — relaxed SQLite durability for catch-up. See [Performance Read And Query](Performance-Read-And-Query).
 - `index watch --mode state|history` — whether to apply via the materialized state tree or via the full history. See [Performance Read And Query](Performance-Read-And-Query).
-- `--sign` / `--sign-key` — commit signing. Each signed commit pays the signing backend's per-commit cost. See [Performance Write Throughput](Performance-Write-Throughput) and `docs/PERFORMANCE.md` §3.
+- `--sign` / `--sign-key` — commit signing. Each signed commit pays the signing backend's per-commit cost. See [Performance Write Throughput](Performance-Write-Throughput) and the signing-cost table on [Performance Tuning Knobs](Performance-Tuning-Knobs).
 - Collection indexes declared via `ledgerdb schema` — each declared index adds per-PUT/PATCH cost to the watcher's apply path. See [Performance Read And Query](Performance-Read-And-Query).
 - CAS retry budget — compile-time constants at `internal/infra/gitrepo/tx_store.go:31-32`. See [Performance Write Throughput](Performance-Write-Throughput).
 
 ## What this section deliberately does not claim
 
-LedgerDB does not currently publish absolute throughput numbers in this wiki. The reason is honesty rather than reticence: the bench harness emits per-iteration timings, and converting to "X writes per second on Y hardware" requires a stable hardware reference and a tuning posture that the project does not currently maintain. `docs/PERFORMANCE.md` §3 quotes order-of-magnitude signing costs (SSH 30-60ms, GPG 50-100ms, HSM 100-400ms) as guidance; everything else is left to the reader's own run.
+LedgerDB does not currently publish absolute throughput numbers in this wiki. The reason is honesty rather than reticence: the bench harness emits per-iteration timings, and converting to "X writes per second on Y hardware" requires a stable hardware reference and a tuning posture that the project does not currently maintain. The signing-cost table on [Performance Tuning Knobs](Performance-Tuning-Knobs) quotes order-of-magnitude per-commit costs (SSH 30-60ms, GPG 50-100ms, HSM 100-400ms) as guidance; everything else is left to the reader's own run.
 
 A few claims that are *not* made:
 
@@ -81,7 +81,7 @@ A few claims that are *not* made:
 - There is no published memory-under-load number. The benches report `B/op` and `allocs/op` per iteration, not steady-state heap residency.
 - There is no published cold-start cost. Every bench runs in a fresh `b.TempDir()`, so the harness *includes* cold-start cost in each iteration; teasing out the steady-state cost requires reading `setupRepo` and separately accounting for the init phase.
 
-The path forward, captured in Epic [#8](https://github.com/osvaldoandrade/ledgerdb/issues/8) ("Performance, Benchmarks & Tuning"), is a real bench harness with hardware pinning and JSON-output throughput numbers (`docs/PERFORMANCE.md` §7). Until that lands, the discipline is to publish methodology rather than figures.
+The path forward, captured in Epic [#8](https://github.com/osvaldoandrade/ledgerdb/issues/8) ("Performance, Benchmarks & Tuning"), is a real bench harness with hardware pinning and JSON-output throughput numbers. Until that lands, the discipline is to publish methodology rather than figures.
 
 ## Mental model
 
@@ -96,6 +96,5 @@ Performance work in LedgerDB is almost always work in one of those three layers 
 - [Performance Tuning Knobs](Performance-Tuning-Knobs)
 - [Performance Bench Harness](Performance-Bench-Harness)
 - [Observability Metrics](Observability-Metrics)
-- `docs/PERFORMANCE.md` — the operator-facing tuning guide. Quoted figures (signing costs, layout thresholds) originate there.
 - `bench/` — the Go benchmark harness this section describes.
 - `internal/infra/gitrepo/tx_store.go` — the CAS retry loop and the compile-time retry budget.
