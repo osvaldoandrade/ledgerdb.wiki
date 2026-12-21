@@ -49,6 +49,7 @@
 - [Bench Harness](Performance-Bench-Harness)
 
 ## Operations
+- [Maintenance Runbook](Ops-Maintenance-Runbook)
 - [PITR](Ops-PITR)
 - [Replication and HA](Ops-Replication-HA)
 - [Alerts](Ops-Alerts)
@@ -56,4 +57,9 @@
 
 ## Stability
 - [v1.0 Contract](Stability-V1)
+- [Storage Contract](Stability-Storage-Contract)
 - [Deprecation Policy](Stability-Deprecation)
+
+## Decisions
+- [Pack Reader and One Pack per Write](ADR-Pack-Storage)
+- [History Compaction](ADR-History-Compaction)
