@@ -1,175 +1,966 @@
+<!-- Generated from the LedgerDB source for v0.3.1 by internal/tools/clidoc. The release workflow republishes this page for every release, so edits made on the wiki are lost: change the command help in internal/cli or internal/tools/clidoc/reference.md.tmpl instead. -->
 # SDK CLI Reference
 
-This page is the comprehensive reference for the `ledgerdb` command-line interface. Every command is implemented in `internal/cli/`, wired into the root command in [`internal/cli/root.go`](../tree/main/internal/cli/root.go), and dispatched through `internal/cli/execute.go`. The cobra command tree is constructed in `newRootCmd`; the bulk of the command bodies live in `internal/cli/commands.go`, with newer or larger commands split into `cmd_*.go` files. The page below groups commands the way the root constructor groups them, describes each one in the same shape (synopsis, what it does, key flags, tradeoffs), and points at the implementing file. The CLI is the canonical surface for LedgerDB; the Go and TypeScript SDKs described on the sibling pages compose the same commands.
+This page lists every command and flag of the `ledgerdb` command-line interface in **v0.3.1**. It is generated from the command definitions in the source each time a version is released, so it says what `ledgerdb <command> --help` says in that version. [Run Locally](Get-Started-Run-Locally) walks through the commands in the order a new repository needs them, and the [Go SDK](SDK-Go-SDK) and [TypeScript SDK](SDK-TypeScript-SDK) run the same operations from a program.
 
-## Global flags and environment
+## Global flags
 
-Persistent flags are declared on the root command in `internal/cli/root.go` and apply to every subcommand. They are loaded from environment variables first, then overridden by explicit flags.
+These flags apply to every command. A flag given on the command line takes precedence over its environment variable, and the environment variable over the default.
 
-| Flag | Env | Default | Purpose |
+| Flag | Environment | Default | Description |
 |---|---|---|---|
-| `--repo` | — | `.` | Path to the repository directory; every command resolves files relative to it. |
-| `--json` | — | `false` | Emit structured JSON on stdout instead of the human-readable renderer. Disables ANSI colour. |
-| `--log-level` | `LEDGERDB_LOG_LEVEL` | `info` | One of `debug`, `info`, `warn`, `error`; configured by `platform.ConfigureLogger` in `PersistentPreRunE`. |
-| `--log-format` | `LEDGERDB_LOG_FORMAT` | `text` | `text` or `json`; chooses the slog handler. |
-| `--sign` | `LEDGERDB_GIT_SIGN` | `false` | Sign every git commit produced by write commands. Requires a configured gpg or ssh signer. |
-| `--sign-key` | `LEDGERDB_GIT_SIGN_KEY` | `""` | Key id passed to git for signing. Setting it implicitly enables `--sign`. |
-| `--sync` | `LEDGERDB_AUTO_SYNC` | `true` | Run `git fetch` before each write and `git push` after; the auto-sync behaviour is implemented by `runWithAutoSync` in `commands.go`. |
+| `--durability string` | `LEDGERDB_DURABILITY` | `full` | Write durability: full (every acknowledged write survives a power loss), ordered (never corrupts; a power loss may lose the last writes), relaxed (bulk imports) |
+| `--json` |  |  | Emit JSON output |
+| `--log-format string` | `LEDGERDB_LOG_FORMAT` | `text` | Log format (text, json) |
+| `--log-level string` | `LEDGERDB_LOG_LEVEL` | `info` | Log level (debug, info, warn, error) |
+| `--repo string` |  | `.` | Path to the repository |
+| `--sign` | `LEDGERDB_GIT_SIGN` |  | Sign git commits (requires gpg/ssh configuration) |
+| `--sign-key string` | `LEDGERDB_GIT_SIGN_KEY` |  | Signing key id for git commit signing |
+| `--sync` | `LEDGERDB_AUTO_SYNC` | `true` | Auto-fetch before writes and auto-push after |
 
-The `--json` flag also suppresses the spinner (`spinnerEnabled` in `internal/cli/ui.go`) and the colour renderer. Errors are normalised through `NormalizeError` in `internal/cli/errors.go` and mapped to exit codes: `1` internal, `2` validation, `3` not found, `4` conflict.
+`ledgerdb --version` prints the version, and `--help` (or `-h`) prints the help of any command.
 
-The `PersistentPreRunE` hook in `newRootCmd` reads `db.yaml` from `--repo` and resolves `StreamLayout` and `HistoryMode` from the manifest so that subcommands inherit the correct mode without having to be told. `init`, `clone`, and `restore` skip that read because they run before a manifest exists.
+## Environment variables
 
-## Repository commands
+Besides the variables of the global flags above, LedgerDB reads these:
 
-These three commands create, copy, and inspect the repository itself. Their implementations are in `internal/cli/commands.go` (`newInitCmd`, `newCloneCmd`, `newStatusCmd`, `newPushCmd`).
+| Variable | Purpose |
+|---|---|
+| `LEDGERDB_GIT_TOKEN` | Token for HTTPS remotes, used by `clone`, fetch and push. When it is not set, `GITHUB_TOKEN` and then `GH_TOKEN` are used. |
+| `LEDGERDB_GIT_USERNAME` | User name sent with the token. The default is `x-access-token`. |
+
+When a fetch or push fails to authenticate, LedgerDB runs it again with the `git` command, so git's own credential helpers apply. It never prompts for credentials.
+
+## Output and exit codes
+
+Commands print text meant for people. With `--json` they print JSON on stdout instead, and tools should always use it. [Storage Contract](Stability-Storage-Contract) lists the JSON fields and exit codes that tools can rely on.
+
+| Exit code | `kind` | Meaning |
+|---|---|---|
+| 0 | | The command succeeded. |
+| 1 | `internal` | Unexpected failure: I/O, git, or a bug. |
+| 2 | `validation` | Invalid input: a flag, an argument, a JSON payload, a name, a schema violation, or a repository whose format cannot be determined. |
+| 3 | `not_found` | The document, transaction or blob does not exist. A deleted document is reported as not found. |
+| 4 | `conflict` | The repository changed under the command or is inconsistent: another writer, a busy repository, a sync conflict, or a failed integrity check. |
+
+With `--json`, a command that fails prints one JSON object on stderr:
+
+```json
+{
+  "code": 4,
+  "kind": "conflict",
+  "message": "...",
+  "retryable": true
+}
+```
+
+`retryable` is true when running the same command again can succeed without changing anything: the repository was busy, or another writer moved `main` first. When that writer changed the same document, running a `doc put` again replaces its version, so read the document first if that matters. A conflict that needs a decision, such as a document changed on both sides of a sync, is not retryable and carries a `details` object; for a sync conflict it lists the documents and the ref that keeps the local commits. Decide on `retryable` and `kind`, never on the message text.
+
+`doctor` is the exception: its exit code is the health of the repository (0 ok, 1 warnings, 2 critical).
+
+## Commands
+
+| Command | Description |
+|---|---|
+| [`ledgerdb backup`](#ledgerdb-backup) | Create a sealed tar.gz backup of the repository |
+| [`ledgerdb backup verify`](#ledgerdb-backup-verify) | Check a backup: hashes, restore into a temp dir, deep integrity verify |
+| [`ledgerdb clone`](#ledgerdb-clone) | Clone a LedgerDB repository |
+| [`ledgerdb collection`](#ledgerdb-collection) | Manage collections and schemas |
+| [`ledgerdb collection apply`](#ledgerdb-collection-apply) | Create or update a collection schema |
+| [`ledgerdb completion`](#ledgerdb-completion) | Generate the autocompletion script for the specified shell |
+| [`ledgerdb completion bash`](#ledgerdb-completion-bash) | Generate the autocompletion script for bash |
+| [`ledgerdb completion fish`](#ledgerdb-completion-fish) | Generate the autocompletion script for fish |
+| [`ledgerdb completion powershell`](#ledgerdb-completion-powershell) | Generate the autocompletion script for powershell |
+| [`ledgerdb completion zsh`](#ledgerdb-completion-zsh) | Generate the autocompletion script for zsh |
+| [`ledgerdb diff`](#ledgerdb-diff) | Compare per-collection document state between two refs |
+| [`ledgerdb doc`](#ledgerdb-doc) | Operate on documents |
+| [`ledgerdb doc delete`](#ledgerdb-doc-delete) | Delete a document (tombstone) |
+| [`ledgerdb doc get`](#ledgerdb-doc-get) | Read a document state |
+| [`ledgerdb doc log`](#ledgerdb-doc-log) | Show document history |
+| [`ledgerdb doc patch`](#ledgerdb-doc-patch) | Apply a JSON Patch delta |
+| [`ledgerdb doc put`](#ledgerdb-doc-put) | Write a document snapshot |
+| [`ledgerdb doc revert`](#ledgerdb-doc-revert) | Revert a document to a previous transaction |
+| [`ledgerdb doctor`](#ledgerdb-doctor) | Report repository health (exit 0 ok, 1 warn, 2 critical) |
+| [`ledgerdb index`](#ledgerdb-index) | External index operations |
+| [`ledgerdb index sync`](#ledgerdb-index-sync) | Sync the SQLite index from the ledger |
+| [`ledgerdb index watch`](#ledgerdb-index-watch) | Continuously sync the SQLite index |
+| [`ledgerdb init`](#ledgerdb-init) | Initialize a LedgerDB repository |
+| [`ledgerdb inspect`](#ledgerdb-inspect) | Decode internal blobs |
+| [`ledgerdb inspect blob`](#ledgerdb-inspect-blob) | Decode a transaction blob by git object hash |
+| [`ledgerdb integrity`](#ledgerdb-integrity) | Verify ledger integrity |
+| [`ledgerdb integrity verify`](#ledgerdb-integrity-verify) | Verify hash chains and report corruption |
+| [`ledgerdb maintenance`](#ledgerdb-maintenance) | Repository maintenance operations |
+| [`ledgerdb maintenance gc`](#ledgerdb-maintenance-gc) | Run git garbage collection |
+| [`ledgerdb maintenance run`](#ledgerdb-maintenance-run) | Pack refs and objects, expire reflogs, prune safely and compact the index |
+| [`ledgerdb maintenance snapshot`](#ledgerdb-maintenance-snapshot) | Create snapshot txs for long patch chains |
+| [`ledgerdb migrate`](#ledgerdb-migrate) | Run ordered schema migrations |
+| [`ledgerdb migrate apply`](#ledgerdb-migrate-apply) | Apply pending migrations in order |
+| [`ledgerdb migrate status`](#ledgerdb-migrate-status) | Report applied and pending migrations |
+| [`ledgerdb push`](#ledgerdb-push) | Push local commits to origin |
+| [`ledgerdb query`](#ledgerdb-query) | Query the SQLite sidecar index |
+| [`ledgerdb query explain`](#ledgerdb-query-explain) | Run EXPLAIN QUERY PLAN against the SQLite sidecar |
+| [`ledgerdb repair`](#ledgerdb-repair) | Repair repository metadata |
+| [`ledgerdb repair manifest`](#ledgerdb-repair-manifest) | Write db.yaml from the repository's documents |
+| [`ledgerdb repl`](#ledgerdb-repl) | Start an interactive REPL |
+| [`ledgerdb restore`](#ledgerdb-restore) | Restore a repository from a sealed tar.gz backup |
+| [`ledgerdb schema`](#ledgerdb-schema) | Manage JSON Schema files |
+| [`ledgerdb schema scaffold`](#ledgerdb-schema-scaffold) | Emit a starter JSON Schema for a collection |
+| [`ledgerdb serve`](#ledgerdb-serve) | Run a resident process that executes CLI requests sent as JSON Lines over stdio |
+| [`ledgerdb stats`](#ledgerdb-stats) | Show repository operational summary |
+| [`ledgerdb status`](#ledgerdb-status) | Show repository status |
+| [`ledgerdb sync`](#ledgerdb-sync) | Integrate origin's main and publish local commits without discarding any |
+| [`ledgerdb truncate`](#ledgerdb-truncate) | Record a history-truncation plan (no data is removed) |
+| [`ledgerdb version`](#ledgerdb-version) | Print the CLI version, source commit and build date |
+
+### `ledgerdb backup`
+
+Create a sealed tar.gz backup of the repository.
+
+The archive holds a git bundle of every ref, db.yaml, collections/ and migrations/, and backup.json, which records the sha256 of every archived file. It is written to a temporary file next to the destination, fsynced and only then renamed into place, so a failed backup never leaves a partial archive behind or replaces a previous one.
+
+`--include-sidecar` adds a consistent snapshot (SQLite VACUUM INTO) of the index at `--sidecar-path`, taken safely while the index is in use. Restore never restores it: the index is rebuilt with `ledgerdb index sync`.
+
+Check an archive with `ledgerdb backup verify <file>`.
+
+```text
+ledgerdb backup [flags]
+ledgerdb backup [command]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--include-sidecar` |  | Include a consistent snapshot of the SQLite sidecar (off by default; it is rebuildable) |
+| `-o, --output string` |  | Output tarball path (defaults to ledgerdb-backup-\<utc\>.tar.gz) |
+| `--sidecar-path string` |  | Path to the SQLite sidecar to snapshot (requires `--include-sidecar`) |
+
+Subcommands:
+
+- [`verify`](#ledgerdb-backup-verify): Check a backup: hashes, restore into a temp dir, deep integrity verify
+
+#### `ledgerdb backup verify`
+
+Check that a backup archive can be restored.
+
+Every hash recorded in backup.json is checked, the archive is restored into a temporary directory, `integrity verify --deep` runs on the result and the temporary copy is removed. Exits non-zero when the archive is invalid (exit 2) or the restored repository fails verification (exit 4).
+
+```text
+ledgerdb backup verify <file> [flags]
+```
+
+### `ledgerdb clone`
+
+Clone a LedgerDB repository as a bare repository into path, by default a directory named after the last part of the URL. LedgerDB uses only main: the clone takes refs/heads/main, or the remote's HEAD when it has no main.
+
+git does not version db.yaml, so clone writes it from the format detected in the documents, or with the defaults when there are no documents yet. When the documents do not settle the format, the clone is kept and the command fails, asking for `ledgerdb repair manifest`. Collection definitions (collections/) are not in git either: apply them again in the clone. The git settings are the same as after `ledgerdb init`. HTTPS remotes take their token from LEDGERDB\_GIT\_TOKEN, GITHUB\_TOKEN or GH\_TOKEN.
+
+```text
+ledgerdb clone <url> [path] [flags]
+```
+
+### `ledgerdb collection`
+
+Manage collections and schemas.
+
+```text
+ledgerdb collection [flags]
+ledgerdb collection [command]
+```
+
+Subcommands:
+
+- [`apply`](#ledgerdb-collection-apply): Create or update a collection schema
+
+#### `ledgerdb collection apply`
+
+Create or update a collection. `--schema` is checked to be a valid JSON Schema and stored as the collection's schema. `--indexes` declares the fields the SQLite sidecar indexes: a comma-separated list of fields, or a JSON array of {"name", "fields", "unique"} objects for composite and unique indexes. A unique index does not block indexing: duplicates are recorded in the sidecar's ledger\_index\_violations table.
+
+Writes are not validated against the schema unless the collection enforces it: `--enforce-schema=true` makes every put, patch and revert validate the resulting document, `--enforce-schema=false` stops it, and leaving the flag out keeps the current setting.
+
+The definition is stored in collections/\<name\>/ in the repository directory, outside the git history: backups include it, but clones do not.
+
+```text
+ledgerdb collection apply <name> [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--enforce-schema` |  | Validate every written document against the schema (true/false; unchanged when omitted) |
+| `--indexes string` |  | Index fields: comma-separated names or JSON array of {name,fields\[\],unique?} |
+| `--schema string` |  | Path to JSON schema (required) |
+
+### `ledgerdb completion`
+
+Generate the autocompletion script for ledgerdb for the specified shell. See each sub-command's help for details on how to use the generated script.
+
+```text
+ledgerdb completion [command]
+```
+
+Subcommands:
+
+- [`bash`](#ledgerdb-completion-bash): Generate the autocompletion script for bash
+- [`fish`](#ledgerdb-completion-fish): Generate the autocompletion script for fish
+- [`powershell`](#ledgerdb-completion-powershell): Generate the autocompletion script for powershell
+- [`zsh`](#ledgerdb-completion-zsh): Generate the autocompletion script for zsh
+
+#### `ledgerdb completion bash`
+
+Generate the autocompletion script for the bash shell.
+
+This script depends on the 'bash-completion' package. If it is not installed already, you can install it via your OS's package manager.
+
+To load completions in your current shell session:
+
+```text
+source <(ledgerdb completion bash)
+```
+
+To load completions for every new session, execute once:
+
+**Linux:**
+
+```text
+ledgerdb completion bash > /etc/bash_completion.d/ledgerdb
+```
+
+**macOS:**
+
+```text
+ledgerdb completion bash > $(brew --prefix)/etc/bash_completion.d/ledgerdb
+```
+
+You will need to start a new shell for this setup to take effect.
+
+```text
+ledgerdb completion bash
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--no-descriptions` |  | disable completion descriptions |
+
+#### `ledgerdb completion fish`
+
+Generate the autocompletion script for the fish shell.
+
+To load completions in your current shell session:
+
+```text
+ledgerdb completion fish | source
+```
+
+To load completions for every new session, execute once:
+
+```text
+ledgerdb completion fish > ~/.config/fish/completions/ledgerdb.fish
+```
+
+You will need to start a new shell for this setup to take effect.
+
+```text
+ledgerdb completion fish [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--no-descriptions` |  | disable completion descriptions |
+
+#### `ledgerdb completion powershell`
+
+Generate the autocompletion script for powershell.
+
+To load completions in your current shell session:
+
+```text
+ledgerdb completion powershell | Out-String | Invoke-Expression
+```
+
+To load completions for every new session, add the output of the above command to your powershell profile.
+
+```text
+ledgerdb completion powershell [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--no-descriptions` |  | disable completion descriptions |
+
+#### `ledgerdb completion zsh`
+
+Generate the autocompletion script for the zsh shell.
+
+If shell completion is not already enabled in your environment you will need to enable it.  You can execute the following once:
+
+```text
+echo "autoload -U compinit; compinit" >> ~/.zshrc
+```
+
+To load completions in your current shell session:
+
+```text
+source <(ledgerdb completion zsh)
+```
+
+To load completions for every new session, execute once:
+
+**Linux:**
+
+```text
+ledgerdb completion zsh > "${fpath[1]}/_ledgerdb"
+```
+
+**macOS:**
+
+```text
+ledgerdb completion zsh > $(brew --prefix)/share/zsh/site-functions/_ledgerdb
+```
+
+You will need to start a new shell for this setup to take effect.
+
+```text
+ledgerdb completion zsh [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--no-descriptions` |  | disable completion descriptions |
+
+### `ledgerdb diff`
+
+Compare the documents of two refs (commits, branches or tags) and list, per collection, the documents added, changed and removed from refA to refB. The state of each document at each ref is folded from the transactions reachable from it. Counts are always complete; `--limit` caps the documents listed per category and collection.
+
+```text
+ledgerdb diff <refA> <refB> [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--collection string` |  | Limit results to one collection |
+| `--limit int` | `50` | Maximum entries per category, per collection (0 = unlimited) |
+
+### `ledgerdb doc`
+
+Operate on documents.
+
+```text
+ledgerdb doc [flags]
+ledgerdb doc [command]
+```
+
+Subcommands:
+
+- [`delete`](#ledgerdb-doc-delete): Delete a document (tombstone)
+- [`get`](#ledgerdb-doc-get): Read a document state
+- [`log`](#ledgerdb-doc-log): Show document history
+- [`patch`](#ledgerdb-doc-patch): Apply a JSON Patch delta
+- [`put`](#ledgerdb-doc-put): Write a document snapshot
+- [`revert`](#ledgerdb-doc-revert): Revert a document to a previous transaction
+
+#### `ledgerdb doc delete`
+
+Delete a document by writing a tombstone transaction. Nothing is erased: `ledgerdb doc log` still lists every revision, and `ledgerdb doc revert` can bring the document back. `ledgerdb doc get` then exits 3 (not found).
+
+By default the write fetches origin first and syncs afterwards (see `--sync`). With `--json` it prints {"commit", "tx\_hash", "tx\_id"}.
+
+```text
+ledgerdb doc delete <collection> <doc_id> [flags]
+```
+
+#### `ledgerdb doc get`
+
+Print the current version of a document, as canonical JSON. It is read from the state/ tree, or rebuilt from the transaction stream when the document has no state entry. A deleted or unknown document exits 3 (not found). With `--json` it prints {`doc`, "tx\_hash", "tx\_id", "op"}.
+
+```text
+ledgerdb doc get <collection> <doc_id> [flags]
+```
+
+#### `ledgerdb doc log`
+
+List the transactions of a document, newest first, with the tx\_hash, tx\_id, parent\_hash, timestamp (Unix nanoseconds) and op of each. A page holds at most `--limit` entries; when the history goes on, the output carries a next\_cursor to pass as `--cursor` for the next page. With `--json` it prints {"entries": \[...\], "next\_cursor"}.
+
+```text
+ledgerdb doc log <collection> <doc_id> [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--cursor string` |  | Opaque cursor returned by a previous page |
+| `--limit int` | `100` | Maximum entries per page |
+
+#### `ledgerdb doc patch`
+
+Apply a JSON Patch (RFC 6902), from `--ops` (inline JSON array) or `--file`, to the current document. The patch is stored as a transaction linked to the previous one, and the state/ tree receives the patched document, so reads do not replay it. A collection that enforces its schema rejects a result that does not validate (exit 2).
+
+By default the write fetches origin first and syncs afterwards (see `--sync`). With `--json` it prints {"commit", "tx\_hash", "tx\_id"}.
+
+```text
+ledgerdb doc patch <collection> <doc_id> [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--file string` |  | Path to JSON Patch operations |
+| `--ops string` |  | Inline JSON Patch operations |
+
+#### `ledgerdb doc put`
+
+Write the whole document, from `--payload` (inline JSON) or `--file`.
+
+The JSON is canonicalized (members sorted as in RFC 8785, numbers kept as written) and stored as a TxV3 transaction whose parent is the document's previous transaction. The commit moves main with a compare-and-swap: when another writer moved main first, the write is retried with backoff, and the command exits 4 (retryable) if it keeps losing. A collection that enforces its schema rejects a document that does not validate (exit 2).
+
+By default the write fetches origin first and syncs afterwards (see `--sync`). With `--json` it prints {"commit", "tx\_hash", "tx\_id"}.
+
+```text
+ledgerdb doc put <collection> <doc_id> [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--file string` |  | Path to JSON document payload |
+| `--payload string` |  | Inline JSON document payload |
+
+#### `ledgerdb doc revert`
+
+Write a new revision whose content is the document as of an earlier transaction, named by `--tx-id` or `--tx-hash` (see `ledgerdb doc log`). History is never rewritten: reverting to a tombstone deletes the document again, and reverting to any other transaction writes it in full.
+
+By default the write fetches origin first and syncs afterwards (see `--sync`). With `--json` it prints {"commit", "tx\_hash", "tx\_id"}.
+
+```text
+ledgerdb doc revert <collection> <doc_id> [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--tx-hash string` |  | Target transaction hash from doc log |
+| `--tx-id string` |  | Target transaction ID from doc log |
+
+### `ledgerdb doctor`
+
+Inspects the repository without modifying it and reports one line per check:
+
+```text
+main_ref           refs/heads/main readable and pointing to a commit
+manifest           db.yaml present and consistent with the documents tree
+loose_objects      warn >= 5000, critical >= 50000 (run "ledgerdb maintenance run")
+packs              warn >= 64, critical >= 256 pack files
+stale_locks        git *.lock files older than 30s (crashed git processes)
+gc_auto            gc.auto must be 0 so git never gcs concurrently with writers
+remote             ahead/behind refs/remotes/origin/main
+sidecar            ledger_index_state.last_commit vs main (with --db)
+maintenance        last "maintenance run" outcome
+```
+
+The report status is the worst check status. Exit code: 0 ok, 1 warn, 2 critical. When the repository cannot be inspected at all, an error is printed on stderr (JSON with `--json`) and the usual error exit code is used.
+
+```text
+ledgerdb doctor [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--db string` |  | Path to the SQLite index sidecar (enables the sidecar lag check) |
+
+### `ledgerdb index`
+
+External index operations.
+
+```text
+ledgerdb index [flags]
+ledgerdb index [command]
+```
+
+Subcommands:
+
+- [`sync`](#ledgerdb-index-sync): Sync the SQLite index from the ledger
+- [`watch`](#ledgerdb-index-watch): Continuously sync the SQLite index
+
+#### `ledgerdb index sync`
+
+Bring the SQLite sidecar at `--db` up to date with main, once. The sidecar is a projection that can be rebuilt at any time: LedgerDB itself never reads it.
+
+```text
+--mode state    one row per document with its current version, read from
+                the state/ tree; each sync applies only the documents that
+                changed since the previous one (default)
+--mode history  every transaction, replayed commit by commit
+```
+
+With `--fetch` (the default), origin's main is fetched first, and local main moves to it only when that discards nothing. The last indexed commit is recorded in the sidecar (ledger\_index\_state), so the next sync starts there. When that commit no longer exists, the sidecar is rebuilt in amend mode or with `--auto-rebuild`; otherwise the sync fails (exit 4).
+
+```text
+ledgerdb index sync [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--auto-rebuild` |  | Reset and rebuild the index when its last indexed commit no longer exists (amend mode always does) |
+| `--batch-commits int` | `1` | Commits per SQLite transaction (\>=1, history mode) |
+| `--batch-docs int` | `2000` | Documents per SQLite transaction (\>=1, state mode) |
+| `--db string` |  | Path to SQLite index database (required) |
+| `--fast` |  | Relax SQLite durability for faster indexing |
+| `--fetch` | `true` | Fetch remote updates before syncing |
+| `--mode string` | `state` | Index source (history, state) |
+
+#### `ledgerdb index watch`
+
+Continuously sync the SQLite index.
+
+A failed sync does not stop the watcher: the error is reported on stderr (also with `--quiet`) and in the metrics, and the sync is retried with exponential backoff starting at `--interval` and capped at one minute. Use `--exit-after-errors` to let a supervisor restart a watcher that keeps failing. SIGINT/SIGTERM stop the watcher cleanly with exit code 0.
+
+```text
+ledgerdb index watch [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--audit-flush-interval duration` | `1s` | Interval between buffered audit-log flushes. |
+| `--audit-log string` |  | Append JSON Lines audit records to the given path ('-' for stdout). Empty disables the audit log. |
+| `--auto-rebuild` |  | Reset and rebuild the index when its last indexed commit no longer exists (amend mode always does) |
+| `--batch-commits int` | `1` | Commits per SQLite transaction (\>=1, history mode) |
+| `--batch-docs int` | `2000` | Documents per SQLite transaction (\>=1, state mode) |
+| `--db string` |  | Path to SQLite index database (required) |
+| `--exit-after-errors int` |  | Exit after N consecutive sync errors (0 keeps retrying with backoff) |
+| `--fast` |  | Relax SQLite durability for faster indexing |
+| `--fetch` | `true` | Fetch remote updates before syncing |
+| `--interval duration` | `5s` | Polling interval for sync |
+| `--jitter duration` |  | Add random jitter to the polling interval |
+| `--metrics-addr string` |  | Bind Prometheus /metrics on host:port (use 'auto' for 127.0.0.1:9090). Empty disables metrics. |
+| `--metrics-allow-public` |  | Allow binding the metrics endpoint to a non-loopback host (off by default). |
+| `--mode string` | `state` | Index source (history, state) |
+| `--once` |  | Run a single sync and exit |
+| `--only-changes` |  | Only emit output when new data is applied |
+| `--quiet` |  | Suppress output (errors are still reported) |
 
 ### `ledgerdb init`
 
+Create a bare git repository at `--repo` and write its manifest, db.yaml.
+
+The layout and the history mode are fixed for the life of the repository:
+
+```text
+--layout sharded       documents/<collection>/<aa>/<bb>/DOC_<hash>: two
+                       levels of directories named after the hash (default)
+--layout flat          documents/<collection>/DOC_<hash>
+--history-mode append  every write adds a transaction file and a commit, so
+                       the whole history stays readable (default)
+--history-mode amend   every write replaces the document's transaction and
+                       makes a commit without parent: only the latest state
+                       stays reachable
 ```
-ledgerdb init [--name <db>] [--layout flat|sharded] [--history-mode append|amend] [--remote <url>]
+
+git does not version db.yaml: a clone recreates it from the documents (see `ledgerdb clone`). init sets gc.auto=0, so git never starts a gc while LedgerDB writes; `ledgerdb maintenance run` does that work. With `--remote`, origin is configured, and writes then fetch from it and push to it (see `--sync`).
+
+```text
+ledgerdb init [flags]
 ```
 
-Initialises a new ledger at `--repo`. Calls `repoapp.NewInitService(...).Init(...)` which writes `db.yaml`, creates the initial commit, and (if `--remote` is set) configures `origin`. The `--layout` choice fixes how transaction streams are arranged on disk — `flat` keeps one ref per collection, `sharded` splits by document hash and is the better default for collections that grow past a few thousand documents. `--history-mode` chooses between `append` (every transaction is a new commit; history is immutable) and `amend` (writes can rewrite the tip; needed for index `--mode state` to allow resets). The choice is permanent for the repo.
+| Flag | Default | Description |
+|---|---|---|
+| `--history-mode string` | `append` | History mode (append, amend) |
+| `--layout string` | `sharded` | Stream layout (flat, sharded) |
+| `--name string` |  | Database name |
+| `--remote string` |  | Remote URL to configure as origin |
 
-### `ledgerdb clone <url> [path]`
+### `ledgerdb inspect`
 
-Wraps `git clone` through `repoapp.NewCloneService`. The remote must point at a LedgerDB repository (i.e. one with a `db.yaml` at the root). The post-clone state is identical to a freshly initialised repo of the same layout and history mode.
+Decode internal blobs.
 
-### `ledgerdb status`
+```text
+ledgerdb inspect [flags]
+ledgerdb inspect [command]
+```
 
-Prints the resolved repo path, the current HEAD hash, and the manifest summary (`Name`, `Version`, `StreamLayout`, `HistoryMode`, `CreatedAt`). The JSON form, defined by `statusOutput` in `commands.go`, is stable and is the form used by tooling.
+Subcommands:
+
+- [`blob`](#ledgerdb-inspect-blob): Decode a transaction blob by git object hash
+
+#### `ledgerdb inspect blob`
+
+Decode the TxV3 transaction stored in a git blob, given the blob's object hash (as "git ls-tree" shows it), and print its fields: tx\_hash, tx\_id, timestamp, collection, doc\_id, op, parent\_hash, schema\_version, and the snapshot or the patch.
+
+```text
+ledgerdb inspect blob <hash> [flags]
+```
+
+### `ledgerdb integrity`
+
+Verify ledger integrity.
+
+```text
+ledgerdb integrity [flags]
+ledgerdb integrity [command]
+```
+
+Subcommands:
+
+- [`verify`](#ledgerdb-integrity-verify): Verify hash chains and report corruption
+
+#### `ledgerdb integrity verify`
+
+Verify every document stream: HEAD present, transactions decodable and valid, and the hash chain linked from the head without duplicates, cycles or orphans. Without `--incremental` or `--since` the verify is full and read-only.
+
+`--deep` also replays every patch and checks that the state/ snapshot equals the document rebuilt from the stream (issue code state\_mismatch).
+
+`--incremental` verifies only the streams changed since the last successful incremental run, recorded in refs/ledgerdb/verified (refs/ledgerdb/verified-deep with `--deep`), and advances that ref when no issue is found. The first run verifies everything.
+
+`--since` \<commit\> verifies only the streams changed since a commit and records nothing.
+
+By default the command exits 0 and reports issues in its output. With `--fail-on-issues` it exits 4 (conflict) when any issue is found, so schedulers and alerting can act on the exit code.
+
+```text
+ledgerdb integrity verify [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--deep` |  | Rebuild documents by applying patches and compare them with state/ |
+| `--fail-on-issues` |  | Exit with code 4 when any issue is found (default: report and exit 0) |
+| `--incremental` |  | Verify only streams changed since the last incremental run (refs/ledgerdb/verified) and advance it |
+| `--since string` |  | Verify only streams changed since this commit (records nothing) |
+| `--workers int` |  | Parallel verification workers (0 = number of CPUs) |
+
+### `ledgerdb maintenance`
+
+Repository maintenance operations.
+
+```text
+ledgerdb maintenance [flags]
+ledgerdb maintenance [command]
+```
+
+Subcommands:
+
+- [`gc`](#ledgerdb-maintenance-gc): Run git garbage collection
+- [`run`](#ledgerdb-maintenance-run): Pack refs and objects, expire reflogs, prune safely and compact the index
+- [`snapshot`](#ledgerdb-maintenance-snapshot): Create snapshot txs for long patch chains
+
+#### `ledgerdb maintenance gc`
+
+Run git garbage collection under the exclusive repository lock: it waits for in-flight writes and holds new ones until it finishes (a writer waits up to 30s, then fails with a repository busy error).
+
+```text
+ledgerdb maintenance gc [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--prune string` |  | Prune unreachable objects older than this date (git gc `--prune`). Default: git's own expiry (gc.pruneExpire, 2 weeks), which keeps objects of in-flight writes from other tools; "now" prunes everything unreachable (gc waits for LedgerDB writers either way) |
+
+#### `ledgerdb maintenance run`
+
+Runs routine repository maintenance while holding the exclusive repository lock (writers wait; the command fails with "repository is busy" after `--lock-timeout`):
+
+```text
+1. git pack-refs --all
+2. git reflog expire --expire=90.days.ago --all
+3. git repack: geometric (git >= 2.33, incremental otherwise); with --full,
+   one pack of everything reachable plus a cruft pack (git >= 2.37) that
+   keeps recently unreachable objects
+4. git prune --expire=2.weeks.ago (skipped when nothing is left loose)
+5. git fsck --connectivity-only, with --fsck
+6. SQLite PRAGMA wal_checkpoint(TRUNCATE) and PRAGMA optimize, with --db
+```
+
+Unreachable objects younger than 2.weeks.ago are always kept. The outcome is recorded in \<git dir\>/ledgerdb-maintenance.json (read by `ledgerdb doctor`). A failing fsck exits with code 4 after printing the result.
+
+```text
+ledgerdb maintenance run [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--db string` |  | Path to the SQLite index sidecar to checkpoint and optimize |
+| `--fsck` |  | Check object connectivity after repacking (git fsck `--connectivity-only`) |
+| `--full` |  | Repack everything into one pack (slower; incremental geometric repack by default) |
+| `--lock-timeout duration` | `2m0s` | How long to wait for in-flight writers |
+
+#### `ledgerdb maintenance snapshot`
+
+Write a snapshot transaction (op merge, holding the whole document) at the head of every document whose read would replay more than `--threshold` transactions since its newest self-contained one. Reads and index rebuilds then start from the snapshot. `--max` caps the snapshots written in one run, and `--dry-run` only lists the candidates.
+
+Snapshots are ordinary writes: by default they fetch origin first and sync afterwards (see `--sync`).
+
+```text
+ledgerdb maintenance snapshot [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--dry-run` |  | Report snapshot candidates without writing |
+| `--max int` |  | Maximum snapshots to create (0 = unlimited) |
+| `--threshold int` | `50` | Snapshot a document when a read would replay more than this many transactions |
+
+### `ledgerdb migrate`
+
+Run ordered schema migrations.
+
+```text
+ledgerdb migrate [flags]
+ledgerdb migrate [command]
+```
+
+Subcommands:
+
+- [`apply`](#ledgerdb-migrate-apply): Apply pending migrations in order
+- [`status`](#ledgerdb-migrate-status): Report applied and pending migrations
+
+#### `ledgerdb migrate apply`
+
+Apply, in order, the migrations in the repository's migrations/ directory that the manifest does not list as applied. Each migration is a file named NNNN\_slug.json holding {`collection`, `schema`, "indexes"}, and applying it is a `ledgerdb collection apply` of that collection. The names of applied migrations are recorded in db.yaml (applied\_migrations). `--target` stops after the migration with that number, and `--dry-run` only lists what would run.
+
+```text
+ledgerdb migrate apply [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--dry-run` |  | Preview migrations that would be applied |
+| `--target int` |  | Apply up to this migration number (0 = apply all) |
+
+#### `ledgerdb migrate status`
+
+List the migrations already applied, as recorded in db.yaml, and the ones in the migrations/ directory that are still pending.
+
+```text
+ledgerdb migrate status [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--json` |  | Emit JSON output |
 
 ### `ledgerdb push`
 
-Runs `git push` against `origin`. Useful when `--sync=false` has been used to defer pushes; the implementation simply calls `autoPush` from `commands.go`.
+Push local main to origin as a fast-forward. Writes push by themselves unless `--sync=false` is set; push publishes the commits made that way. A push never overwrites origin: when origin's main has moved, it fails with a conflict (exit 4), and `ledgerdb sync` integrates both sides. Without an origin there is nothing to do.
 
-## Collection and schema commands
+```text
+ledgerdb push [flags]
+```
 
-A collection is a typed bucket of documents. Its schema is a JSON Schema file and its index list is a comma-separated set of field names or a JSON array of composite specs.
+### `ledgerdb query`
 
-### `ledgerdb collection apply <name> --schema <path> [--indexes <spec>]`
+Query the SQLite sidecar index.
 
-Implemented by `newCollectionApplyCmd` in `commands.go`. Reads the schema from the local filesystem (`filesystem.SchemaSource{}`), validates it with `schema.JSONSchemaValidator{}`, parses `--indexes` with `collectionapp.ParseIndexSpecs` — which accepts either a comma list (`"status,assignee"`) or a JSON array of `{name,fields[],unique?}` objects for composite indexes (the format added in commit `cdc4a85`) — and commits the result. Auto-sync wraps the call: fetch before, push after, unless `--sync=false`.
+```text
+ledgerdb query [flags]
+ledgerdb query [command]
+```
 
-A `collection` group also exists as a parent command (`newCollectionCmd`), but it currently has exactly one subcommand. There is no `collection list` in the binary today.
+Subcommands:
 
-### `ledgerdb schema scaffold <name> [--output <path>] [--minimal] [--force]`
+- [`explain`](#ledgerdb-query-explain): Run EXPLAIN QUERY PLAN against the SQLite sidecar
 
-Implemented in `internal/cli/cmd_schema_scaffold.go`. Writes a starter JSON Schema for a collection, either to `schemas/<name>.json` (the default), to a chosen path, or to stdout (`--output -`). The `--minimal` form emits `{ type: "object" }`; the default form includes `id`, `created_at`, `updated_at` with their RFC and pattern constraints. The collection name is validated against `domain.IsValidCollectionName`. Returns `ErrScaffoldFileExists` if the target already exists and `--force` was not supplied.
+#### `ledgerdb query explain`
 
-## Document commands
+Show how SQLite would run a query on the sidecar: the SQL runs under EXPLAIN QUERY PLAN, on a read-only connection, and the plan is printed as a tree. Use it to check that a query uses the indexes declared with `ledgerdb collection apply`.
 
-The `doc` subtree is the per-document CRUD surface. Every write goes through `runWithAutoSync`; every read goes straight to the git store. Constructors are in `commands.go` (`newDocPutCmd`, `newDocGetCmd`, `newDocPatchCmd`, `newDocDeleteCmd`, `newDocRevertCmd`, `newDocLogCmd`).
+```text
+ledgerdb query explain <sql> [flags]
+```
 
-### `ledgerdb doc put <collection> <doc_id> --payload <json> | --file <path>`
+| Flag | Default | Description |
+|---|---|---|
+| `--db string` |  | Path to SQLite index database (defaults to \<repo\>/index.db) |
 
-Writes a full snapshot of the document. The payload is either an inline JSON string or a path read with `readJSONInput`. Internally builds a `docapp.NewPutService` with the canonicaliser, `txv3` encoder, SHA-256 hasher, ULID generator, and the layout and history mode loaded from the manifest. On success it emits `{ commit, tx_hash, tx_id }` (the `putOutput` struct).
+### `ledgerdb repair`
 
-### `ledgerdb doc get <collection> <doc_id>`
+Repair repository metadata.
 
-Reads the current state of the document by walking the per-doc stream and replaying snapshots and patches. Emits raw JSON on stdout by default; with `--json` it emits a `getOutput` wrapper that also includes `tx_hash`, `tx_id`, and `op`.
+```text
+ledgerdb repair [flags]
+ledgerdb repair [command]
+```
 
-### `ledgerdb doc patch <collection> <doc_id> --ops <json> | --file <path>`
+Subcommands:
 
-Applies a JSON Patch (RFC 6902). The patcher (`jsonpatch.Patcher{}`) is applied against the current snapshot inside `docapp.NewPatchService`. The resulting commit references the previous `tx_hash` so the chain is verifiable.
+- [`manifest`](#ledgerdb-repair-manifest): Write db.yaml from the repository's documents
 
-### `ledgerdb doc delete <collection> <doc_id>`
+#### `ledgerdb repair manifest`
 
-Writes a tombstone. The document is not removed from history; the latest tx is a `delete` op and `doc get` returns `ErrDocDeleted` for it.
+Write db.yaml (which git does not version, so clones lack it) from the stream format detected in the documents on refs/heads/main.
 
-### `ledgerdb doc revert <collection> <doc_id> --tx-id <ulid> | --tx-hash <sha>`
+Layout and history mode come from `--layout`/`--history-mode`, else from the documents, else from the existing db.yaml, else the defaults (sharded, append). Name, created\_at and applied\_migrations of an existing db.yaml are kept. A value that contradicts the documents or a readable db.yaml is only written with `--force`; when collections disagree on the format, pass both `--layout` and `--history-mode` together with `--force`.
 
-Rewinds the document to a previous transaction by writing a new snapshot whose contents match the target. The original history is preserved; this is a forward-only operation regardless of history mode.
+```text
+ledgerdb repair manifest [flags]
+```
 
-### `ledgerdb doc log <collection> <doc_id> [--limit N] [--cursor <token>]`
+| Flag | Default | Description |
+|---|---|---|
+| `--force` |  | Write even when it contradicts the documents or the existing db.yaml |
+| `--history-mode string` |  | History mode to record (append, amend); detected when omitted |
+| `--layout string` |  | Stream layout to record (flat, sharded); detected when omitted |
 
-Lists the per-document transaction history. Cursor-paginated since commit `ec88eb6`; `--cursor` is an opaque base64 token returned as `next_cursor` on the previous page. The default page size is `docapp.DefaultLogPageLimit`.
+### `ledgerdb repl`
 
-## Index commands
+Read ledgerdb commands line by line and run each one: the line `doc get tasks t-1` runs `ledgerdb doc get tasks t-1`. `--repo` and `--json`, given to repl, apply to every line that does not set them. Words can be quoted with double or single quotes. Type \\h for help, and \\q or exit to quit. With `--script` the lines come from a file, and the REPL ends at its end.
 
-The SQLite sidecar is built and refreshed by the `index` subtree. The index is rebuildable from the ledger and is therefore not part of the durable state of the database.
+```text
+ledgerdb repl [flags]
+```
 
-### `ledgerdb index sync --db <path> [--fetch] [--batch-commits N] [--fast] [--mode history|state]`
+| Flag | Default | Description |
+|---|---|---|
+| `--script string` |  | Read commands from a file non-interactively |
 
-Implemented by `newIndexSyncCmd` in `commands.go`. Opens the SQLite database (via `sqliteindex.OpenWithOptions` with `Fast: <flag>` to relax WAL durability), constructs `indexapp.NewSyncService`, and runs a single sync. `--mode state` materialises the current state per document; `--mode history` materialises the full transaction log. `--batch-commits` controls how many git commits are grouped into a single SQLite transaction (>=1). The `--fast` flag is the typical choice when rebuilding from scratch and `--mode state` is the typical choice when the SQLite file is meant to be a queryable mirror of the current state.
+### `ledgerdb restore`
 
-### `ledgerdb index watch --db <path> [--interval 5s] [--jitter 0] [--only-changes] [--once] [--quiet] [--metrics-addr ...] [--audit-log ...]`
+Restore a repository from a backup archive (format v1 or v2).
 
-The single long-lived command in the system. Polls in a loop, calling `service.Sync` on every iteration and applying `--jitter` to the interval to avoid thundering-herd polls when several watchers run against the same upstream. `--once` runs a single sync and exits; combined with cron, it is the right way to drive periodic indexing without leaving a process resident. `--only-changes` suppresses the per-iteration summary when no commits applied. The opt-in observability flags added in commit `7179d14` are `--metrics-addr` (binds a Prometheus `/metrics` endpoint; defaults to loopback unless `--metrics-allow-public` is set) and `--audit-log` (JSON Lines file, `-` for stdout, with `--audit-flush-interval` controlling buffer cadence). The metrics and audit observers are wired through `indexapp.NewCombinedObserver` and avoid the typed-nil-interface footgun documented in the source.
+Every hash recorded in the archive is checked before anything is written. The git data, db.yaml, collections/ and migrations/ are restored into an empty or new `--target` directory and `integrity verify --deep` runs on the result unless `--skip-verify` is given; on any failure the target is cleaned up again.
 
-## Integrity and inspection commands
+The SQLite sidecar is never restored, even when the archive contains one: rebuild it with `ledgerdb index sync --repo <target> --db <path>`.
 
-### `ledgerdb integrity verify [--deep]`
+```text
+ledgerdb restore [flags]
+```
 
-Constructs `integrityapp.NewVerifyService` and walks every per-doc stream verifying parent hashes match. `--deep` additionally rebuilds documents by replaying patches, which catches latent JSON-Patch failures that a hash-only walk would miss. Returns exit code `4` (`ExitConflict`) on integrity failure.
+| Flag | Default | Description |
+|---|---|---|
+| `-i, --input string` |  | Backup tarball path (required) |
+| `--skip-verify` |  | Skip post-restore integrity verification (not recommended) |
+| `--target string` |  | Target directory (default: ./restored-\<utc\>) |
 
-### `ledgerdb inspect blob <hash>`
+### `ledgerdb schema`
 
-Decodes a transaction blob by its git object hash. Useful when staring at a git log entry and needing to know which document and op it corresponds to. Emits the decoded `txv3` record either pretty-printed or as JSON.
+Manage JSON Schema files.
 
-## Maintenance commands
+```text
+ledgerdb schema [flags]
+ledgerdb schema [command]
+```
 
-### `ledgerdb maintenance gc [--prune <when>]`
+Subcommands:
 
-Runs `git gc --prune=<when>` against the repository. The default `--prune=now` is aggressive and the right choice immediately after a `truncate`; pass `--prune=2.weeks.ago` to keep dangling objects for a recovery window.
+- [`scaffold`](#ledgerdb-schema-scaffold): Emit a starter JSON Schema for a collection
 
-### `ledgerdb maintenance snapshot [--threshold 50] [--max N] [--dry-run]`
+#### `ledgerdb schema scaffold`
 
-Walks per-doc streams whose patch chain length exceeds `--threshold` and writes a new full snapshot transaction at the tip. This bounds the cost of `doc get` and of index rebuilds. `--max` caps the number of snapshots written in one pass; `--dry-run` reports candidates without writing.
+Write a starter JSON Schema for a collection to schemas/\<name\>.json, to `--output`, or to stdout with `--output` -. The default schema requires id, created\_at and updated\_at and allows no other properties than the ones it lists; `--minimal` writes only "type": "object". An existing file is kept unless `--force` is given. Edit the file, then pass it to `ledgerdb collection apply --schema`.
 
-## Disaster-recovery commands
+```text
+ledgerdb schema scaffold <name> [flags]
+```
 
-The DR triad is implemented in `cmd_backup.go`, `cmd_restore.go`, and `cmd_truncate.go`. The shapes here were added in commit `8842571`.
+| Flag | Default | Description |
+|---|---|---|
+| `--force` |  | Overwrite existing file |
+| `--minimal` |  | Emit a minimal schema (just type: object) |
+| `-o, --output string` |  | Output path (use '-' for stdout; default schemas/\<name\>.json) |
 
-### `ledgerdb backup [--output <path>] [--include-sidecar] [--sidecar-path <path>]`
+### `ledgerdb serve`
 
-Creates a sealed `tar.gz` of the repository through `drapp.NewBackupService`. The default output path is `ledgerdb-backup-<utc>.tar.gz`. The SQLite sidecar is excluded by default because it is derivable; `--include-sidecar` embeds it for restore-time speed.
+Reads one JSON request per line from stdin and writes one JSON response per line to stdout. Requests run sequentially, in-process, each on a fresh command tree, so repository handles and pack indexes are loaded once:
 
-### `ledgerdb restore --input <path> [--target <dir>] [--skip-verify]`
+```text
+request:  {"id": <any JSON>, "args": ["--json", "doc", "get", "c", "id"], "stdin": "<optional>"}
+response: {"id": <same id>, "exit_code": 0, "stdout": "...", "stderr": "..."}
+```
 
-Extracts a backup tarball into `--target` (or `./restored-<utc>`) and, by default, runs `integrity verify` against the result. `--skip-verify` is not recommended; the warning is printed unconditionally when set.
+A response carries exactly what a CLI process run with the same arguments would print and its exit code (errors as JSON on stderr with `--json`). Output that is not valid UTF-8 is base64-encoded and flagged with "stdout\_encoding"/"stderr\_encoding": "base64". Requests without `--repo` use the serve `--repo`. Malformed requests get exit\_code 2 and a validation error. `serve`, `repl` and `index watch` are rejected.
 
-### `ledgerdb truncate --before <ts|ulid|tx_id> [--collection <name>] [--dry-run] [--yes]`
+`--index-db`: after any request that moves refs/heads/main of the serve repository, or after a successful doc put/patch/delete/revert, maintenance snapshot, sync, collection apply, migrate apply or restore, serve runs `index sync --mode state --fetch=false --fast` in-process and reports it in "index\_sync": {"ok": true, "last\_commit": "..."} so the sidecar is always at main (write-through).
 
-Destructively rewrites history so that transactions older than the threshold are dropped from per-doc streams, keeping the latest snapshot per document. `--before` accepts an ISO-8601 timestamp, unix nanoseconds, or a `tx_id`. `--dry-run` produces the plan only; running without `--dry-run` requires `--yes`. The implementation creates a backup branch before rewriting (see `truncateExecutionOutput`).
+`--auto-maintenance`: when no request arrived for `--maintenance-idle` and at least `--maintenance-loose-threshold` objects were written since the last maintenance (objects outside the largest pack, loose ones included), `maintenance run` (incremental) executes between requests.
 
-## Migration commands
+EOF on stdin ends the process with exit code 0; SIGINT/SIGTERM end it after the in-flight request. stdout carries protocol lines only; logs go to stderr.
 
-### `ledgerdb migrate apply [--target N] [--dry-run]` and `ledgerdb migrate status`
+```text
+ledgerdb serve [flags]
+```
 
-Implemented in `cmd_migrate.go`. Migrations are a directory of ordered `collection apply` operations that the service replays. `--target` stops at a specific migration number; the default applies all pending. The `manifestStoreAdapter` bridges between `gitrepo`'s package-level helpers and the migrate service's port.
+| Flag | Default | Description |
+|---|---|---|
+| `--auto-maintenance` | `true` | Run maintenance when idle and written objects pile up |
+| `--index-db string` |  | SQLite sidecar to keep at main after every write (write-through) |
+| `--maintenance-idle duration` | `30s` | Idle time before maintenance may run |
+| `--maintenance-loose-threshold int` | `5000` | Objects written since the last maintenance (loose or outside the largest pack) that make idle maintenance due |
+| `--stdio` |  | Speak JSON Lines over stdin/stdout (required) |
 
-## Diagnostic and reporting commands
+### `ledgerdb stats`
 
-### `ledgerdb stats [--collection <name>]`
+Summarize the repository: disk usage, git objects (loose objects and packs), the manifest, per collection the number of documents, the time of the last write and the average and maximum chain depth (sampled over part of the streams), and how far main is ahead of or behind origin's main.
 
-Implemented in `cmd_stats.go`. Reports repo size, git object counts, per-collection document counts, average and maximum patch-chain depth (sampled across `statsSampleStreams = 256` streams), and replication lag against `origin/main` if a remote is configured. The collection-level depth metrics are the right signal for deciding when to run `maintenance snapshot`.
+A deep chain means reads replay many transactions: run `ledgerdb maintenance snapshot`. Many loose objects or packs call for `ledgerdb maintenance run`; `ledgerdb doctor` checks both.
 
-### `ledgerdb diff <refA> <refB> [--collection <name>] [--limit 50]`
+```text
+ledgerdb stats [flags]
+```
 
-Implemented in `cmd_diff.go`. Compares per-collection document state between two refs (commit hashes, branch names, or tags) and prints added/changed/removed sets. `--limit` caps the per-category, per-collection list; counts are always full.
+| Flag | Default | Description |
+|---|---|---|
+| `--collection string` |  | Limit collection-level stats to one collection |
 
-## Query and REPL
+### `ledgerdb status`
 
-### `ledgerdb query explain <sql> [--db <path>]`
+Print the repository path, whether it is bare, the commit main points to, and the manifest: name, version, layout, history mode and creation time. There is no head before the first write, and the manifest is reported missing when db.yaml does not exist.
 
-Implemented in `cmd_query_explain.go`. Opens the SQLite sidecar read-only and runs `EXPLAIN QUERY PLAN <sql>`, returning the plan as a nested tree (driven by parent links in the explain rows). The default `--db` is `<repo>/index.db`. See [SDK REPL And Query Explain](SDK-REPL-And-Query-Explain) for a worked example of reading the output.
+```text
+ledgerdb status [flags]
+```
 
-### `ledgerdb repl [--script <path>]`
+### `ledgerdb sync`
 
-Implemented in `cmd_repl.go`. An interactive command loop that dispatches each line back through `newRootCmd` with `--repo` and `--json` prepended where the user did not already supply them. Without `--script` it reads from stdin and prints `ledgerdb> ` (or `<repo>> `) as the prompt. With `--script` it reads from a file non-interactively and exits at EOF. Tokenisation supports double-quoted, single-quoted, and backslash-escaped tokens (`splitReplLine`). The full UX is described on [SDK REPL And Query Explain](SDK-REPL-And-Query-Explain).
+Fetch origin's main, integrate it and push local commits.
 
-## Output and error model
+Local main only fast-forwards, or, when both sides have new commits, the local commits are replayed on top of origin's main with their transaction bytes unchanged. A document changed on both sides is a conflict:
 
-Every command supports `--json`. The JSON shapes are stable Go structs defined alongside their commands — `putOutput`, `getOutput`, `logOutput`, `indexSyncOutput`, `statusOutput`, `backupOutput`, `restoreOutput`, `truncateOutput`, `statsOutput`, `diffOutput`, `migrateApplyOutput` — and tools should script against them rather than parsing the human-readable form.
+```text
+fail    stop and leave local main untouched (default)
+theirs  keep origin's version of each conflicting document
+ours    write the local version on top of origin's version
+```
 
-Errors are normalised through `NormalizeError` in `internal/cli/errors.go`. Validation errors (`ErrCollectionRequired`, `ErrInvalidCollection`, `ErrInvalidCursor`, and the rest) become exit code `2`. Not-found errors (`ErrDocNotFound`, `ErrTxNotFound`, `ErrBlobNotFound`) become `3`. Conflict errors (`ErrHeadChanged`, `ErrSyncConflict`, `ErrIntegrityFailed`) become `4`. Anything else is `1`. The mapping is the single place to add new error classifications; if a new sentinel is not listed there it will end up as a generic internal error.
+Before any resolution the local tip is saved under refs/ledgerdb/conflicts/, so local commits are never lost.
+
+```text
+ledgerdb sync [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--on-conflict string` | `fail` | Documents changed locally and remotely: fail, theirs or ours |
+
+### `ledgerdb truncate`
+
+Plan the truncation of history older than a threshold and record the plan.
+
+Truncate does NOT remove data or rewrite history. With `--yes` it creates two branches and leaves main untouched:
+
+```text
+ledgerdb-backup-pretruncate-<utc>  safety branch at main's current tip
+ledgerdb-truncated-<utc>           a commit on top of main (same tree) whose
+                                   message records the plan
+```
+
+"dropped\_tx" counts the transactions a future history compaction would drop; today every transaction stays in the repository. Use `--dry-run` to preview the plan without recording anything.
+
+```text
+ledgerdb truncate [flags]
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--before string` |  | Threshold: ISO-8601 timestamp, tx\_id, or Unix time (seconds, ms, µs or ns, inferred from magnitude) |
+| `--collection string` |  | Limit the plan to a single collection |
+| `--dry-run` |  | Report the plan without recording anything |
+| `--yes` |  | Confirm recording the plan and safety branches (required outside `--dry-run`; no data is removed) |
+
+### `ledgerdb version`
+
+Print the version, the source commit and the build date stamped into the binary. With `--json` it prints {`version`, "commit", "date"}. `ledgerdb --version` prints the version alone.
+
+```text
+ledgerdb version [flags]
+```
 
 ## See also
 
-- [SDK Go SDK](SDK-Go-SDK) — the in-process equivalent of these commands.
-- [SDK TypeScript SDK](SDK-TypeScript-SDK) — the Node bridge to these commands.
-- [SDK REPL And Query Explain](SDK-REPL-And-Query-Explain) — interactive use of `ledgerdb repl` and `query explain`.
-- [CLI Reference](SDK-CLI-Reference) — the older single-page summary; this page supersedes it.
-- [Operations and CLI Strategy](SDK-CLI-Reference) — design rationale for the CLI-first surface.
+- [Go SDK](SDK-Go-SDK) and [TypeScript SDK](SDK-TypeScript-SDK): the same operations from a program.
+- [REPL and Query Explain](SDK-REPL-And-Query-Explain): `ledgerdb repl` and `ledgerdb query explain` in practice.
+- [Maintenance Runbook](Ops-Maintenance-Runbook): which commands to run, and when, to keep a repository healthy.
+- [Storage Contract](Stability-Storage-Contract): the JSON output and exit codes that tools can rely on.
+
+---
+
+This page is generated from the LedgerDB source for every release, and changes made on the wiki are overwritten. To change it, edit the command help in [`internal/cli`](https://github.com/osvaldoandrade/ledgerdb/tree/main/internal/cli) or the page template, [`internal/tools/clidoc/reference.md.tmpl`](https://github.com/osvaldoandrade/ledgerdb/blob/main/internal/tools/clidoc/reference.md.tmpl).
