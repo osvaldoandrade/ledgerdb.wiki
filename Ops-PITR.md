@@ -1,10 +1,10 @@
 # Operations: Point-in-Time Recovery
 
-> **Status:** Design proposal. No implementation in the v0.2.x series; see the open questions at the end and Epic [#7](https://github.com/osvaldoandrade/ledgerdb/issues/7) for the implementation tracker.
+> **Status:** Design proposal. Nothing on this page is implemented as of v0.3.1, and `ledgerdb --help` lists no `pitr` command; see the open questions at the end and Epic [#7](https://github.com/osvaldoandrade/ledgerdb/issues/7) for the implementation tracker.
 
-LedgerDB today has no native point-in-time recovery. The only supported restore path is "take a periodic backup (essentially `git clone --mirror` of the canonical repo); on disaster, copy the backup into place and restart." That gives you the state at the moment the backup was taken, nothing else. There is no way to say "roll the live repo to the state it was in immediately after transaction `tx_id=…` was applied" or "give me the state as of `2026-05-12T14:30:00Z`."
+LedgerDB today has no native point-in-time recovery. The supported restore path is a backup: `ledgerdb backup` writes a sealed archive (a git bundle of every ref plus `db.yaml`, `collections/` and `migrations/`, with the SHA-256 of every file), `ledgerdb backup verify` proves that it restores, and `ledgerdb restore` restores it into a new directory and runs `integrity verify --deep` on the result. That gives you the state at the moment the backup was taken, nothing else. There is no way to say "roll the live repo to the state it was in immediately after transaction `tx_id=…` was applied" or "give me the state as of `2026-05-12T14:30:00Z`."
 
-This page documents the planned approach. The mechanism it leans on — replay of deterministic TxV3 blobs onto a snapshot — is already possible by hand today; what is missing is the CLI and the snapshot-tagging cron job.
+This page documents the planned approach. The mechanism it leans on — replay of deterministic TxV3 blobs onto a snapshot — is already possible by hand today; what is missing is the CLI and the snapshot-tagging cron job. Since v0.3.0, `ledgerdb sync` contains a replayer that rewrites commits on top of another tip with their transaction blobs unchanged (`internal/infra/gitrepo/sync.go`).
 
 ## Definition
 
@@ -15,7 +15,7 @@ We define PITR as:
 Two LedgerDB properties make this tractable:
 
 - Every transaction is a TxV3 blob with deterministic `TxID` and `Timestamp` fields (see [TxV3 Format](IO-TxV3-Format) and `internal/domain/tx.go`). Replay is reproducible.
-- Every commit on `refs/heads/main` corresponds to exactly one transaction (the commit message is `ledgerdb tx <txID>`, written by `writeUnsignedCommit` in `internal/infra/gitrepo/tx_store.go:410-434`). The Git DAG **is** the transaction log.
+- Every commit on `refs/heads/main` corresponds to exactly one transaction (the commit message is `ledgerdb tx <txID>`, written by `writeUnsignedCommit` in `internal/infra/gitrepo/tx_store.go`, or by `git commit-tree -S` when commits are signed). The Git DAG **is** the transaction log in `append` mode. In `amend` mode every commit has no parent, so only the latest one stays reachable.
 
 ## Why this is needed
 
@@ -39,12 +39,12 @@ Costs: bounded by backup retention (if your oldest backup is 30 days old and you
 
 ### B. Rewind in place
 
-Use Git directly: find the commit whose message is `ledgerdb tx <target_tx_id>`, `git reset --hard <commit-before-target>` to rewind the live repo.
+Use Git directly: find the commit whose message is `ledgerdb tx <target_tx_id>`, `git update-ref refs/heads/main <commit-before-target>` to rewind the live repo (it is bare, so there is no working tree for `git reset --hard`).
 
 - Cheap: O(1) regardless of history depth.
 - Does not need a separate backup as a starting point.
 
-Costs: destructive (drops every transaction after the target), and breaks replication — mirrors that already fetched the later commits will reject the new history as non-fast-forward (see [Replication and HA](Ops-Replication-HA) §7 on `git push --force`). Recovering replication means re-mirroring every replica.
+Costs: destructive (drops every transaction after the target), and it breaks replication. A LedgerDB clone that already has the later commits sees the rewound `main` as an ancestor of its own, so its next `ledgerdb sync` pushes them back and undoes the rewind; auto-sync runs that sync around every write. Git mirrors that fetch with a forced refspec (`git clone --mirror`) follow the rewrite silently. Making the rewind stick means re-mirroring every replica (see the anti-patterns on [Replication and HA](Ops-Replication-HA) about `git push --force`).
 
 ### C. Snapshot branches / tags
 
@@ -56,7 +56,7 @@ pitr/2026-05-11
 pitr/2026-05-10
 ```
 
-PITR by day is then `git checkout -b recovery-2026-05-12 pitr/2026-05-12`. Trivial to implement (one cron + `git tag`), O(1) lookup, tags propagate over `git fetch` so every mirror has them automatically, non-destructive.
+PITR by day is then `git branch recovery-2026-05-12 pitr/2026-05-12` (`ledgerdb init` and `ledgerdb clone` create bare repositories, so there is nothing to check out). Trivial to implement (one cron + `git tag`), O(1) lookup, tags reach git mirrors with `git fetch`, non-destructive. LedgerDB's own fetch, used by `ledgerdb sync` and auto-sync, fetches only `main` and no tags.
 
 Costs: coarse granularity (a daily tag gives 24h of imprecision), and tags accumulate forever unless pruned.
 
@@ -74,7 +74,7 @@ Given a target (either `tx_id=…` or `time=…`):
 ```
 1. Find the most recent pitr/<date> tag at or before the target.
 2. Create a recovery branch from that tag:
-     git checkout -b recovery-<id> pitr/<date>
+     git branch recovery-<id> pitr/<date>
 3. Walk forward through refs/heads/main commits, in order, applying their
    TxV3 blobs to the recovery branch via the normal PutTx path
    (internal/infra/gitrepo/tx_store.go).
@@ -90,7 +90,7 @@ Given a target (either `tx_id=…` or `time=…`):
 - **Bounded replay cost.** Replay is bounded by the snapshot interval (24h of transactions max), not by the full history depth.
 - **Non-destructive.** Production `refs/heads/main` is untouched. The recovery branch is a separate ref you can inspect, copy out, or promote.
 - **Reproducible.** Deterministic TxV3 fields guarantee that replaying the same commits in order produces the same hashes — verified by the integrity service.
-- **Works on every replica.** Tags fetch normally, so any mirror can serve the recovery without round-tripping to the primary.
+- **Works on every git mirror.** Tags reach mirrors with `git fetch`, so any mirror can serve the recovery without round-tripping to the primary. Clones that only run `ledgerdb sync` do not receive the tags.
 
 ### Configurable snapshot cadence
 
@@ -116,7 +116,7 @@ This is an important property to preserve: any future TxV3 evolution that introd
 
 These are open and should be resolved when the implementation epic is opened.
 
-1. **Cost of replaying multi-million-tx histories.** Even bounded by a 24h snapshot interval, a high-throughput LedgerDB instance could have hundreds of thousands of transactions per day. Is sequential `PutTx`-style replay fast enough, or does the implementation need a bulk-import path that skips per-tx CAS retries?
+1. **Cost of replaying multi-million-tx histories.** Even bounded by a 24h snapshot interval, a high-throughput LedgerDB instance could have hundreds of thousands of transactions per day. Is sequential `PutTx`-style replay fast enough, or does the implementation need a bulk-import path that skips per-tx CAS retries? (`--durability relaxed`, meant for bulk imports, already skips the barrier and the device flush, but still moves the ref once per write.)
 2. **Integration with history retention** (#81, deferred). Today `ledgerdb truncate` only records a plan and two branches; it removes no data, so every PITR target remains reachable. If history compaction ships ([ADR: History Compaction](ADR-History-Compaction)), a PITR target that falls *before* a compaction checkpoint must fail loudly (or fall back to a cold backup), and the two features must agree on a shared retention metadata field.
 3. **CLI surface.** Proposed:
    ```
@@ -126,21 +126,21 @@ These are open and should be resolved when the implementation epic is opened.
    ledgerdb pitr --list-snapshots
    ```
    Open: should `--to` default to "recovery branch" or "in-place rewind"? Strong recommendation: branch by default; in-place must require an explicit `--destructive` flag.
-4. **State-tree updates during replay.** The state path (the `statePath` block in `PutTx` at `internal/infra/gitrepo/tx_store.go`) is updated alongside each transaction. Replay must reproduce these state updates faithfully — confirm that re-running the same TxV3 against the recovery branch produces the same state blob hashes.
-5. **Signed commits.** When `SignCommits` is enabled (the `writeSignedCommit` path at `tx_store.go:440-486`), replayed commits will have new signatures (different committer time / signer key). Is this acceptable for audit purposes, or does the recovery branch need to carry the *original* signed commits via `git cherry-pick`?
+4. **State-tree updates during replay.** The state entry (written by `writeTxBlobs` in `internal/infra/gitrepo/tx_store.go`) is updated alongside each transaction. Since v0.3.0 a put or a delete stores the stream transaction's own bytes as its state entry; a patch stores a `merge` snapshot built from the transaction (same `tx_id` and timestamp, no `parent_hash`). Replay must reproduce these state updates faithfully — confirm that re-running the same TxV3 against the recovery branch produces the same state blob hashes.
+5. **Signed commits.** When `SignCommits` is enabled (the write path then signs with `git commit-tree -S`), replayed commits will have new signatures (different committer time / signer key). `ledgerdb sync` already works this way: it re-signs the commits it replays (`writeSignedCommit`), so their signatures change and their transaction blobs do not. Is this acceptable for audit purposes, or does the recovery branch need to carry the *original* signed commits via `git cherry-pick`?
 6. **Replication of recovery branches.** Should `pitr/*` tags and `recovery-*` branches propagate to mirrors automatically, or be namespaced so operators opt in?
 
 ## Out of scope
 
 - **Implementation.** This page is a design statement. No code lands until the implementation epic resolves the open questions above.
-- **Backup tooling.** PITR assumes backups exist; producing them is an ops concern handled by your standard Git mirror / object-storage pipeline. The sample workflow at `.github/workflows/backup.yml.example` shows the expected shape.
-- **GC interactions.** If `git gc --prune` removes objects referenced by a `pitr/*` tag, the snapshot is no longer recoverable. Operational guidance for `gc` must be updated when PITR ships.
+- **Backup tooling.** PITR assumes backups exist; producing them is an ops concern handled by `ledgerdb backup` and `ledgerdb backup verify`, or by your standard Git mirror / object-storage pipeline. The sample workflow at `.github/workflows/backup.yml.example` shows the expected shape.
+- **GC interactions.** git never prunes objects a `pitr/*` tag points to, and in `append` mode those commits stay reachable from `main` anyway. In `amend` mode a tag is the only lasting reference to an older commit: once the tag is deleted, maintenance eventually prunes that snapshot. Operational guidance for `gc` and tag retention must be written when PITR ships.
 
 ## See also
 
 - [Replication and HA](Ops-Replication-HA) — the failover playbook that PITR complements.
 - [Integrity and Verification](Concepts-Integrity-And-Verification) — the deep verifier that asserts replay produced a coherent chain.
 - [TxV3 Format](IO-TxV3-Format) — the deterministic on-disk format PITR depends on.
-- [History Modes](Concepts-History-Modes) — append vs amend; amend-mode collections do not retain the history PITR rewinds through.
+- [History Modes](Concepts-History-Modes) — append vs amend; amend-mode repositories do not retain the history PITR rewinds through.
 - `internal/infra/gitrepo/tx_store.go` — the write path that replay must mimic.
 - `internal/app/integrity/verify_service.go` — the verifier that validates the replayed branch.

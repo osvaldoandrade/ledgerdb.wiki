@@ -24,13 +24,14 @@ Writes paid the same price, because they check whether each new object already e
    - After 256 lookups it keeps every 256th name in memory (0.5 MiB for 6.5 M objects), so bulk readers do one block read per lookup.
    - It inflates only the requested object and its delta bases, and caches recent bases. Every offset, size and delta instruction is bounds checked, and every zlib stream is checked against its declared size and checksum.
    - Packs are searched before loose objects, as git does.
-   - Loose objects, alternates, version 1 indexes, objects of 512 MiB or more, and anything the reader reports as corrupt or unsupported are left to go-git.
+   - A lookup that misses lists the pack directory again for as long as the set of packs keeps changing, at most 8 times (since v0.3.1), so it follows packs that a compaction or a repack replaces while it reads. When nothing changed, a miss costs one listing.
+   - Loose objects, alternates, version 1 indexes, objects of 512 MiB or more, and anything the reader reports as corrupt or unsupported are left to go-git. Fetches and pushes (`sync`, `push`, auto-sync) read through go-git too. Since v0.3.1 the go-git handles that LedgerDB opens skip a pack file whose index is missing, as git does, and reload the pack indexes under the same 8-attempt rule.
    - The reader is fuzzed, and tested object by object against `git cat-file` on packs with offset deltas, ref deltas, several packs and repacks.
 2. **A write stores its objects in one pack** (`gitrepo/packwrite.go`): whole objects, zlib level 1 (git's default for loose objects), and an index identical to what `git index-pack` produces.
 3. **Compaction merges small packs** (`gitrepo/packcompact.go`).
    - It runs once there are 24 packs below 256 MiB and uses git's geometric policy: merge the smallest packs until the rest form a progression with factor 2.
    - Whole-object entries are copied byte for byte after a CRC32 check; delta entries are resolved.
-   - It adds the merged pack, orders it before anything else, and only then deletes the sources. It holds the repository lock shared (never at the same time as maintenance) and its own lock, so writers and readers keep running.
+   - It adds the merged pack, orders it before anything else, and only then deletes the sources. It holds the repository lock shared (never at the same time as maintenance) and its own lock, so writers and readers keep running: a reader that loses a deleted pack lists the pack directory again and finds the merged one.
    - One-shot CLI processes compact inline, after the write is acknowledged. The Go SDK and `serve` compact on a background goroutine.
 4. **One durability protocol for all writes.**
    1. The ref lock is created and the new value written out first.
@@ -54,8 +55,8 @@ Measured with each binary writing to its own copy of the repository, one CLI pro
 - **Latency no longer depends on the age of the repository.** Most of a cold call is now starting the process; the SQLite update removed about 6 ms of library initialization from it.
 - **Fewer files and fsyncs per write.** A write creates 2 files instead of about 17. In `full` durability it does 4 writeouts, one barrier and one device flush, where it did about 35 writeouts (one per object and per object directory), one barrier and two device flushes.
 - **The repository holds fewer files** between maintenance runs. Disk use before maintenance is the same as with loose objects, because neither is delta compressed. Maintenance still decides the size on disk.
-- **Maintenance triggers change.** Pack count and `pending_objects` replace loose-object counts. The `pack_index_memory` doctor check was removed, because nothing loads pack indexes any more.
-- **Windows:** a pack another process keeps open cannot be deleted. Compaction leaves it, and a later compaction deletes it.
+- **Maintenance triggers change.** Pack count and `pending_objects` replace loose-object counts. The `pack_index_memory` doctor check was removed, because reads and writes no longer load pack indexes into memory (only fetches and pushes, which read through go-git, still do).
+- **Windows:** a file another process keeps open cannot be deleted, so a compaction can delete the index of a pack it merged but not its pack file. git, LedgerDB's reader and, since v0.3.1, the go-git handles that LedgerDB opens ignore a pack file without its index. Compaction only lists packs that have an index, so the file stays on disk, unread, until it is removed by hand.
 - **Linux:** every writeout is a full fsync, so a write in `full` durability does five. A batched writeout (`sync_file_range` and one fsync, as git does in batch mode) would cut that to about three. It is not done yet.
 
 ## Alternatives rejected

@@ -9,7 +9,7 @@ The general principle is consistent across languages. Every native SDK targets t
 | Language       | Package                                  | Status                         | Issue / Tracking |
 | -------------- | ---------------------------------------- | ------------------------------ | ---------------- |
 | **Go**         | `pkg/ledgerdbsdk`                        | Stable (Tier 1, in-process)    | shipped          |
-| **TypeScript** | `@osvaldoandrade/ledgerdb`               | Beta (Tier 1, CLI bridge)      | Native binding: [#63](https://github.com/osvaldoandrade/ledgerdb/issues/63) |
+| **TypeScript** | `@osvaldoandrade/ledgerdb` (GitHub Packages) | Beta (Tier 1, CLI bridge)  | Native binding: [#63](https://github.com/osvaldoandrade/ledgerdb/issues/63) |
 | **Python**     | `ledgerdb` (planned)                     | Coming soon                    | [#60](https://github.com/osvaldoandrade/ledgerdb/issues/60) |
 | **Rust**       | `ledgerdb` (planned crate)               | Coming soon (Tier 2)           | [#62](https://github.com/osvaldoandrade/ledgerdb/issues/62) |
 | **Java**       | `io.ledgerdb:ledgerdb` (planned)         | Coming soon                    | [#64](https://github.com/osvaldoandrade/ledgerdb/issues/64) |
@@ -90,7 +90,7 @@ def put(repo, collection, doc_id, payload):
     return json.loads(out)
 ```
 
-This is exactly the strategy the TypeScript SDK uses today — see [TypeScript SDK](SDK-TypeScript-SDK) for the operational pattern.
+This is the TypeScript SDK's fallback strategy. Its default is to keep one `ledgerdb serve --stdio` process and send each command to it as a JSON line, such as `{"id": 1, "args": ["--json", "doc", "get", "users", "u1"]}`, reading back `{"id", "exit_code", "stdout", "stderr"}`; a Python bridge can do the same with `subprocess.Popen`. See [TypeScript SDK](SDK-TypeScript-SDK) for the operational pattern.
 
 ## Rust SDK
 
@@ -145,7 +145,7 @@ let mut stmt = conn.prepare(
 
 ### In the meantime
 
-You can integrate from Rust today by invoking the `ledgerdb` CLI through `std::process::Command` with the `--json` flag — the JSON contract is stable and is what the TypeScript SDK already relies on. See [TypeScript SDK](SDK-TypeScript-SDK) for the call pattern (it transfers one-to-one to any language that can spawn a child process).
+You can integrate from Rust today by invoking the `ledgerdb` CLI through `std::process::Command` with the `--json` flag, or by keeping one `ledgerdb serve --stdio` child and exchanging JSON lines with it — the JSON contract is stable and is what the TypeScript SDK already relies on. See [TypeScript SDK](SDK-TypeScript-SDK) for the call pattern (it transfers one-to-one to any language that can spawn a child process).
 
 ## Java SDK
 
@@ -206,25 +206,25 @@ try (var conn = client.indexConnection();
 
 ### In the meantime
 
-You can drive LedgerDB from Java today by invoking the `ledgerdb` CLI via `ProcessBuilder` with `--json`. The JSON contract is stable and matches what the TypeScript SDK already uses.
+You can drive LedgerDB from Java today by invoking the `ledgerdb` CLI via `ProcessBuilder` with `--json`, one process per call or one resident `ledgerdb serve --stdio` process. The JSON contract is stable and matches what the TypeScript SDK already uses.
 
 ## Native TypeScript binding
 
 **Tracking:** [#63](https://github.com/osvaldoandrade/ledgerdb/issues/63).
 
-The TypeScript SDK at [TypeScript SDK](SDK-TypeScript-SDK) is a CLI bridge today: every method spawns the `ledgerdb` binary, parses JSON from stdout, and resolves a Promise. That ships immediately and works without a native module, but it pays a `fork`/`execve` per call (10-30ms floor before the underlying Git work runs), which dominates for workloads doing many small writes per second.
+The TypeScript SDK at [TypeScript SDK](SDK-TypeScript-SDK) is a CLI bridge today: by default every method is a JSON request to one resident `ledgerdb serve --stdio` process, and with a binary that has no `serve` every method spawns the `ledgerdb` binary; either way it parses JSON and resolves a Promise. That ships immediately and works without a native module. The resident process removed the per-call `fork`/`execve` (a one-shot `doc get` takes about 10 ms, the same read through `serve` 0.3 ms at p50), but every call still crosses a process boundary, and the server handles one request at a time.
 
-A native binding that talks to LedgerDB core in-process is on the roadmap. The expected architecture is the Go `pkg/ledgerdb` C-shared library (`make build-core-shared`) loaded into Node through `node-addon-api` or a similar bridge. The same `LedgerDBClient` interface stays in place; only the implementation underneath changes. Existing TS callers should not have to update their code.
+A native binding that talks to LedgerDB core in-process is on the roadmap. The expected architecture is a C shared library built from the Go core with `-buildmode=c-shared`, loaded into Node through `node-addon-api` or a similar bridge. The existing `make build-core-shared` target is not that library: it builds `pkg/ledgerdb` with `-buildmode=shared`, which only Go programs can link. The same `LedgerDBClient` interface stays in place; only the implementation underneath changes. Existing TS callers should not have to update their code.
 
 ## Why CLI bridges first
 
 The first implementation in any new language is almost always a CLI bridge. Two reasons:
 
-The first is shipping cost. A CLI bridge is one wrapper class per language, plus a postinstall hook that downloads the right `ledgerdb` binary for the platform. The TypeScript SDK is roughly 500 lines of TypeScript plus a Node-side postinstall script; that surface ships in a week. A native binding requires either a CGO/JNI/FFI bridge into the Go core or a from-scratch reimplementation of the storage layer; both are months of work plus a per-language test matrix.
+The first is shipping cost. A CLI bridge is one wrapper class per language, plus a postinstall hook that downloads the right `ledgerdb` binary for the platform. The TypeScript SDK is roughly 800 lines of TypeScript, its resident-process client included, plus a Node-side postinstall script; that surface ships in a week. A native binding requires either a CGO/JNI/FFI bridge into the Go core or a from-scratch reimplementation of the storage layer; both are months of work plus a per-language test matrix.
 
 The second is correctness. The CLI binary is the canonical implementation. A bridge that shells out to the same binary the project tests in CI cannot drift in behaviour. A native reimplementation introduces a second code path that has to be kept in sync — every TxV3 change, every CAS retry-policy tweak, every schema-validation rule has to land in both places. Going through the CLI keeps "one source of truth" honest until the native binding is genuinely worth the duplication.
 
-The cost is spawn latency. For a workload doing a few writes per request, the per-call floor of 10-30ms is invisible. For a workload doing thousands of small writes per second, it dominates. The right pattern in that case is either to move to the in-process Go SDK (if the host is Go or can host a Go sidecar), or to keep a `ledgerdb repl` child process resident and pipe commands to it (see [REPL And Query Explain](SDK-REPL-And-Query-Explain) for the resident-CLI pattern), or to batch on the caller side. None of these are SDK-shaped APIs today; the resident-REPL bridge is a likely future addition to several SDKs at once.
+The cost is spawn latency when every call starts a process. For a workload doing a few writes per request, the per-call cost of about 10 ms is invisible. For a workload doing thousands of small writes per second, it dominates. `ledgerdb serve --stdio` removes it: a bridge keeps one process resident and exchanges JSON lines with it (`{id, args, stdin?}` in, `{id, exit_code, stdout, stderr}` out), which the TypeScript SDK does by default since v0.3.0 and any other bridge can do the same way. Beyond that, the options are the in-process Go SDK (if the host is Go or can host a Go sidecar) and batching on the caller side. The REPL (see [REPL And Query Explain](SDK-REPL-And-Query-Explain)) also keeps one process, but it has no request framing, so bridges use `serve`.
 
 ## Tier definitions
 
@@ -241,6 +241,6 @@ The tier of a binding can change as it matures; the Python and Java SDKs are exp
 - [Go SDK](SDK-Go-SDK) — the canonical SDK every other binding mirrors.
 - [TypeScript SDK](SDK-TypeScript-SDK) — the operational pattern for the CLI-bridge approach.
 - [CLI Reference](SDK-CLI-Reference) — the JSON contract every CLI-bridge SDK speaks.
-- [REPL And Query Explain](SDK-REPL-And-Query-Explain) — the resident-CLI pattern that mitigates spawn-cost.
+- [REPL And Query Explain](SDK-REPL-And-Query-Explain) — the interactive REPL and `query explain`.
 - [v1.0 Contract](Stability-V1) — what is frozen in the public SDK surfaces.
 - Epic [#59](https://github.com/osvaldoandrade/ledgerdb/issues/59) — the umbrella tracker for SDK expansion.

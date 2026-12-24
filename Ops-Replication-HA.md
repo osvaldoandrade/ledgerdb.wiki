@@ -50,11 +50,13 @@ On each replica host:
 git clone --mirror https://primary.internal/ledgerdb/orders.git \
     /var/lib/ledgerdb/orders.git
 
-# /etc/cron.d/ledgerdb-fetch (every 30s; tune per RPO target)
+# /etc/cron.d/ledgerdb-fetch (every minute; tune per RPO target)
 * * * * * ledgerdb cd /var/lib/ledgerdb/orders.git && git fetch --quiet --prune
 ```
 
 Point regional readers at the mirror via the same config knobs they would use for the primary (the repo path is the only thing that changes).
+
+`git clone --mirror` does not copy `db.yaml`, which git does not version. Reads still work, because LedgerDB detects the layout and history mode from the tree, but `ledgerdb doctor` warns and commands refuse to guess when collections disagree on the format. Write it once on each mirror with `ledgerdb --repo /var/lib/ledgerdb/orders.git repair manifest`.
 
 ### Trade-offs
 
@@ -78,13 +80,13 @@ When *every* region must accept writes locally (edge deployments, sovereign data
 Each region owns a disjoint slice of the collection namespace:
 
 ```
-collections/
-  us-east-1/orders/...      <- only writable in us-east-1
-  eu-west-1/orders/...      <- only writable in eu-west-1
-  ap-southeast-1/orders/... <- only writable in ap-southeast-1
+documents/
+  orders-us-east-1/...      <- only writable in us-east-1
+  orders-eu-west-1/...      <- only writable in eu-west-1
+  orders-ap-southeast-1/... <- only writable in ap-southeast-1
 ```
 
-Writers in different regions only touch different paths in the Git tree, so their commits never touch the same documents. They still collide on the *ref* `refs/heads/main`, and `ledgerdb sync` resolves that collision.
+A collection name is a single path component (no `/`), so the region goes into the name itself. Writers in different regions only touch different paths in the Git tree, so their commits never touch the same documents. They still collide on the *ref* `refs/heads/main`, and `ledgerdb sync` resolves that collision.
 
 ### Convergence
 
@@ -95,7 +97,7 @@ Run `ledgerdb sync` (Go SDK: `Client.Sync`) on each writer. It does three things
    - if local `main` is behind the remote, it fast-forwards it with compare-and-swap;
    - if local `main` is ahead, there is nothing to integrate;
    - if the two diverged, it replays the local-only commits on top of the remote tip.
-3. Pushes. If the remote moved meanwhile, it repeats from step 1, up to three times.
+3. Pushes. If the remote moved meanwhile, it starts again from step 1. After three cycles in all it gives up with a retryable conflict (exit code 4).
 
 The replay keeps history linear: there are no merge commits, which the history-mode indexer rejects. It reuses every transaction blob byte for byte, so transaction hashes and each document's hash chain stay valid.
 
@@ -104,7 +106,7 @@ The replay keeps history linear: there are no merge commits, which the history-m
   - `ledgerdb sync --on-conflict theirs` keeps the remote version of the conflicting documents and replays everything else;
   - `--on-conflict ours` writes the local version as a new transaction on top of the remote head.
 
-Avoid `git pull`/`git merge` on a LedgerDB repository: merge commits break the history-mode indexer. Also never run `git fetch` with a refspec that force-updates `refs/heads/main`; older LedgerDB releases did this and could discard unpublished local commits.
+Avoid `git pull`/`git merge` on a LedgerDB repository: merge commits break the history-mode indexer. Also never run `git fetch` with a refspec that force-updates `refs/heads/main` in a repository that accepts writes; LedgerDB releases before v0.3.0 did this and could discard unpublished local commits. The read-only mirrors above have no local commits to lose.
 
 **For collections where two regions routinely write the same documents, single-writer primary (above) still gives the simplest semantics.** `sync` makes overlapping writes safe (nothing is lost), but each overlap needs a decision.
 
@@ -120,10 +122,10 @@ Avoid `git pull`/`git merge` on a LedgerDB repository: merge commits break the h
 
 Two writers in the same region (or two pods talking to the same primary) attempt to advance `refs/heads/main` simultaneously.
 
-- `PutTx` calls `CheckAndSetReference`.
-- The loser receives `storage.ErrReferenceHasChanged`.
+- `PutTx` moves `refs/heads/main` with git's lock-file protocol: it creates `main.lock`, checks that `main` still holds the commit the write was built on, and renames the lock into place.
+- The loser gets an error wrapping `storage.ErrReferenceHasChanged`, because `main` moved or another writer holds its lock.
 - The store retries up to `casMaxRetries` (5) with exponential backoff (`casBackoffBase = 25ms`, doubling per attempt, jittered).
-- If all retries fail, the caller gets `domain.ErrHeadChanged` — surface this to the application as a retryable conflict.
+- If all retries fail, the caller gets `domain.ErrHeadChanged` — surface this to the application as a retryable conflict (the CLI exits 4 with `kind: conflict` and `retryable: true`).
 
 This is the **happy path** for write conflicts. CAS keeps the per-repo history linear; the application sees a clean retry signal.
 
@@ -134,8 +136,8 @@ Two replicas were promoted to writable simultaneously (e.g. botched failover). E
 - CAS in `tx_store.go` **does not help here** — it only sees its local ref. Both sides happily advanced their own `refs/heads/main`.
 - Recovery options, in order of preference:
   1. **Pick a winner** (usually the side with more committed business transactions or stricter audit requirements) and quarantine the other side's commits as a backup branch.
-  2. **Manual reconciliation** via `ledgerdb doc revert` to re-apply the loser's transactions on top of the winner's history. Each revert produces a new TxV3 with a fresh `tx_id` and proper `ParentHash` chaining, so the integrity verifier remains happy.
-  3. **Re-run `ledgerdb integrity verify --deep`** on the merged repo to confirm the hash chain is intact (`internal/app/integrity/verify_service.go`, issue codes `IssueChain` and `IssueOrphanTx`).
+  2. **Replay the loser's commits onto the winner** with `ledgerdb sync`: on a copy of the losing side, point `origin` at the winner and run `ledgerdb sync`. It replays the local-only commits on top of the winner's tip, reusing every transaction blob byte for byte, so `tx_id`s, hashes and `ParentHash` chains stay valid, and pushes the result. Documents written on both sides are reported as conflicts and resolved per workspace with `--on-conflict theirs|ours`, as described above. (`ledgerdb doc revert` cannot do this: it only targets transactions already in the document's stream.)
+  3. **Re-run `ledgerdb integrity verify --deep --fail-on-issues`** on the merged repo to confirm the hash chain is intact (`internal/app/integrity/verify_service.go`, issue codes `chain_invalid` and `orphan_tx`).
 
 Split brain is *preventable* — see the failover playbook below. It is not something CAS can fix after the fact.
 
@@ -143,8 +145,8 @@ Split brain is *preventable* — see the failover playbook below. It is not some
 
 A regional writer's push is rejected because the primary has advanced.
 
-- Auto-fetch-then-retry (the default behaviour when `--sync` is on, see [Replication](Concepts-Replication) §2.1) handles this transparently for non-conflicting writes.
-- If the rejected push touches the **same doc** that advanced upstream, CAS on the next attempt will see `ParentHash` no longer matches the current head and return `ErrHeadChanged`. The application must re-read the doc, re-apply its mutation against the new state, and retry.
+- With auto-sync on (`--sync`, the default; env `LEDGERDB_AUTO_SYNC`; see [Replication](Concepts-Replication)), every write runs a safe fetch, the write, then `sync`. A rejected push makes `sync` fetch again and replay the new commit on top of the primary's tip, so non-conflicting writes publish transparently.
+- If the **same doc** advanced upstream, `sync` reports a conflict (exit 4, `retryable: false`, the document in `details.docs`). The write stays committed locally and is preserved under `refs/ledgerdb/conflicts/<timestamp>`; nothing is pushed. Resolve it with `ledgerdb sync --on-conflict ours` (the local version wins) or `--on-conflict theirs` (the remote version wins; re-read the document and write again if the change still applies).
 
 ## Failover playbook
 
@@ -163,24 +165,29 @@ Use this when the primary region is unreachable, degraded, or being taken offlin
    - Primary health-check failure.
    - `ledgerdb_replication_lag_seconds` exceeds threshold on **all** mirrors simultaneously (indicates primary is the source, not the network).
    - Application write error rate spike.
-2. **Stop the bleeding.** Pause writers (drain the queue, return 503, or buffer locally — see [Replication](Concepts-Replication) on the local commit buffer). This is the single most important step: **do not let writers fan out to multiple replicas while the situation is unclear.**
+2. **Stop the bleeding.** Pause writers (drain the queue, return 503, or keep writing locally with `--sync=false`: local commits are never discarded, and `ledgerdb sync` publishes them later). This is the single most important step: **do not let writers fan out to multiple replicas while the situation is unclear.**
 3. **Pick the promotion target.** The mirror with the *lowest* `ledgerdb_replication_lag_seconds` immediately before the incident is the canonical choice. Verify by comparing `git rev-parse refs/heads/main` across mirrors — the candidate should be at or beyond every other mirror.
 4. **Promote.** On the chosen mirror:
    ```bash
    # If it was a --mirror clone, convert it to a normal repo
    git config --unset remote.origin.mirror
+   # The settings ledgerdb init and ledgerdb clone apply: no automatic gc
+   # racing writers or pushes, and a reflog of every ref move
+   git config gc.auto 0
+   git config receive.autogc false
+   git config core.logAllRefUpdates true
    # Update other mirrors to fetch from the new primary
    git remote set-url origin https://new-primary.internal/ledgerdb/orders.git
    ```
    Update DNS / load-balancer / app config so writers target the new primary.
-5. **Notify writers.** Reload configs. Resume the writer pool. Any locally buffered writes (from step 2) push to the new primary now.
-6. **Verify.** Run `ledgerdb integrity verify --deep` against the new primary. This walks every stream, re-hashes every TxV3, and validates the parent chain. **A clean verify is the success criterion for the failover.**
+5. **Notify writers.** Reload configs. Resume the writer pool. Writers that kept writing locally in step 2 publish with `ledgerdb sync`, which replays their commits on top of the new primary's tip.
+6. **Verify.** Run `ledgerdb integrity verify --deep --fail-on-issues` against the new primary. This walks every stream, re-hashes every TxV3, and validates the parent chain. **A clean verify is the success criterion for the failover.**
 
 ### Post-incident
 
-- Re-mirror the recovered ex-primary from the new primary (do **not** let it rejoin with its old refs — that is the path to split brain).
+- Re-mirror the recovered ex-primary from the new primary (do **not** let it rejoin with its old refs — that is the path to split brain). Take a `ledgerdb backup` of it first: writes it accepted after the mirrors' last fetch may exist nowhere else, and `ledgerdb sync`, run on a copy whose `origin` is the new primary, can replay them.
 - Document the actual RPO/RTO observed and update alerts accordingly.
-- If `integrity verify --deep` surfaced any `IssueChain` or `IssueOrphanTx`, open an incident ticket — that indicates real data loss or corruption, not just lag.
+- If `integrity verify --deep` surfaced any `chain_invalid` or `orphan_tx` issue, open an incident ticket — that indicates real data loss or corruption, not just lag.
 
 ## Observability
 
@@ -188,11 +195,12 @@ Minimum metrics to scrape on every replica:
 
 | Metric | Source | Why |
 |--------|--------|-----|
-| `ledgerdb_replication_lag_seconds` | `index watch` (see [Observability Metrics](Observability-Metrics)) | Time since last successful fetch; the primary signal for failover readiness. |
+| `ledgerdb_replication_lag_seconds` | `index watch` (see [Observability Metrics](Observability-Metrics)) | Seconds since the last successful index sync. With `--fetch` (the default) every sync fetches first, so the value also grows while fetches fail; the primary signal for failover readiness. |
 | `git fetch` success/failure counter | systemd / cron exit codes | Detect network or auth regressions before they become lag. |
 | `refs/heads/main` commit hash (gauge / info metric) | `git rev-parse refs/heads/main` | Compare DAG tips across regions without parsing logs. |
+| `ledgerdb doctor --json` checks | Cron + textfile collector (see [Alerts](Ops-Alerts)) | Sidecar lag, stale locks, the manifest and, on clones that run `ledgerdb sync`, ahead/behind `refs/remotes/origin/main`, in one report. |
 | `ledgerdb integrity verify --deep --fail-on-issues` exit code (daily) | Cron + alerting | Catches silent corruption regardless of lag. |
-| Local disk free on the repo volume | node exporter | Git is append-only; replicas grow forever until you GC. |
+| Local disk free on the repo volume | node exporter | Git is append-only; replicas grow with every write, and maintenance only compresses what is there. |
 
 Alerting rules of thumb (the cookbook on [Alerts](Ops-Alerts) makes these concrete):
 
@@ -204,11 +212,11 @@ Alerting rules of thumb (the cookbook on [Alerts](Ops-Alerts) makes these concre
 
 These cause real, reproducible data loss or corruption. Avoid them.
 
-- **`git push --force` against a shared repo.** This rewrites history that other replicas have already fetched and indexed. Their SQLite sidecars point at commits that no longer exist on the new history. The integrity verifier will flag this as `IssueChain` or `IssueOrphanTx` if you are lucky; if you are unlucky, you silently lose TxV3 blobs that were never re-fetched.
-- **Sharing working trees across hosts** (NFS, EFS, shared block storage). Git's object database is not designed for concurrent writers on the same filesystem. The CAS in `tx_store.go` operates on the in-process `Storer`; it cannot serialise two processes mutating the same `.git/` directory through the filesystem.
+- **`git push --force` against a shared repo.** This rewrites history that other replicas have already fetched and indexed. Their SQLite sidecars point at commits that no longer exist on the new history. The integrity verifier will flag this as `chain_invalid` or `orphan_tx` if you are lucky; if you are unlucky, you silently lose TxV3 blobs that were never re-fetched. LedgerDB clones that still hold the old commits replay or push them back with their next `ledgerdb sync`.
+- **Sharing working trees across hosts** (NFS, EFS, shared block storage). Git's object database is not designed for concurrent writers on the same filesystem. LedgerDB serialises the processes of one host with lock files: `main.lock`, created exclusively and renamed into place as git does, and an advisory lock (`flock`) on `ledgerdb.lock`. Both rely on local-filesystem guarantees (exclusive create, atomic rename, advisory locks, fsync) that network filesystems do not reliably provide across hosts.
 - **Treating CAS as cross-replica serialisation.** CAS is per-repo. If your design assumes `PutTx` will block a concurrent writer in another region, you are designing for failure. Use a single writable primary, partition by collection prefix, or wait for CRDT (Epic [#88](https://github.com/osvaldoandrade/ledgerdb/issues/88)).
 - **Promoting a mirror without verifying its DAG tip.** A mirror that is hours behind is *not* a viable primary. Always compare `git rev-parse refs/heads/main` and `ledgerdb_replication_lag_seconds` before swapping origin URLs.
-- **Re-attaching an ex-primary without re-mirroring.** After failover, the old primary's refs are stale and may conflict. Always wipe and `git clone --mirror` from the new primary.
+- **Re-attaching an ex-primary without re-mirroring.** After failover, the old primary's refs are stale and may conflict. Always back it up, wipe it and `git clone --mirror` from the new primary.
 - **Skipping `integrity verify --deep` after recovery.** A repo that *looks* fine after a failover may have orphaned TxV3 blobs or broken parent chains. The deep verifier is the only authoritative check.
 
 ## Summary
@@ -216,7 +224,7 @@ These cause real, reproducible data loss or corruption. Avoid them.
 - **Default:** primary-replica via Git mirror. Simple, predictable, gives you regional read latency and a clear failover path.
 - **Edge / sovereign:** active-active via per-region collection prefixes, with single-writer-per-collection until CRDT lands (Epic [#88](https://github.com/osvaldoandrade/ledgerdb/issues/88)).
 - **Conflicts within a repo:** handled by CAS in `tx_store.go`. Surface `ErrHeadChanged` to applications as retryable.
-- **Split brain:** prevent it via the failover playbook; recover via manual `ledgerdb doc revert` plus `integrity verify --deep`.
+- **Split brain:** prevent it via the failover playbook; recover by replaying one side onto the other with `ledgerdb sync`, then `integrity verify --deep`.
 - **Observe:** `ledgerdb_replication_lag_seconds`, ref-tip gauges, daily deep verify.
 - **Don't:** force-push, share working trees, treat CAS as global serialisation.
 
@@ -227,5 +235,6 @@ These cause real, reproducible data loss or corruption. Avoid them.
 - [Integrity and Verification](Concepts-Integrity-And-Verification) — the deep verifier referenced throughout the failover playbook.
 - [Alerts](Ops-Alerts) — the Prometheus alerting cookbook keyed to the metrics above.
 - [PITR](Ops-PITR) — recovery beyond "promote the freshest mirror," for the case where the canonical history itself is corrupted.
-- `internal/infra/gitrepo/tx_store.go` — the CAS loop, the retry budget, and the auto-fetch / auto-push pair.
+- `internal/infra/gitrepo/tx_store.go` — the CAS loop and the retry budget.
+- `internal/infra/gitrepo/sync.go` and `internal/cli/autosync.go` — `ledgerdb sync`, the safe fetch and auto-sync around writes.
 - `internal/app/integrity/verify_service.go` — the `--deep` verifier.

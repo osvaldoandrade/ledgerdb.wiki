@@ -1,10 +1,10 @@
 # Operations: Binary Blobs
 
-> **Status:** Design proposal. Tracked under Epic [#6](https://github.com/osvaldoandrade/ledgerdb/issues/6). The CLI verbs and the `$blob` sentinel described below are the planned shape; no implementation has shipped in v0.2.x.
+> **Status:** Design proposal. Tracked under Epic [#6](https://github.com/osvaldoandrade/ledgerdb/issues/6). The CLI verbs and the `$blob` sentinel described below are the planned shape; none of it is implemented in v0.3.1, the current release. `ledgerdb --help` lists no `blob` command, `maintenance gc` accepts only `--prune`, and `collection apply` has no blob quota flags. The `blobs/` tree root proposed below also conflicts with the [Storage Contract](Stability-Storage-Contract), which limits the tree of `refs/heads/main` to `documents` and `state`, so that part of the layout must change before it is built.
 
 LedgerDB stores small JSON documents well. It does not store multi-megabyte binary payloads well: stuffing a base64-encoded PDF into a JSON string explodes TxV3 blob size, defeats Git delta compression, and pushes parsing cost onto every reader. This page documents the planned design for first-class binary blob support: an out-of-band content-addressed store layered on `git-lfs`, surfaced through a `$blob` sentinel embedded in TxV3 documents.
 
-The design intentionally piggybacks on the maturity of `git-lfs` rather than building a native object store. The trade-offs — operational dependency on the `git-lfs` binary, bandwidth amplification on clone and fetch, lack of fine-grained ACLs — are discussed at the end. A native blobstore backend remains an open question for v0.4+; the sentinel scheme is forward compatible with any future backend.
+The design intentionally piggybacks on the maturity of `git-lfs` rather than building a native object store. The trade-offs — operational dependency on the `git-lfs` binary, bandwidth amplification on clone and fetch, lack of fine-grained ACLs — are discussed at the end. A native blobstore backend remains an open question for a later release; the sentinel scheme is forward compatible with any future backend.
 
 ## Problem statement
 
@@ -50,7 +50,7 @@ A blob is therefore content-addressed end to end: a malicious or buggy LFS serve
 
 The TxV3 protocol (see [TxV3 Format](IO-TxV3-Format)) treats the snapshot and patch payloads as the canonical document state. Embedding multi-megabyte binary payloads there would:
 
-- Inflate every TxV3 blob, defeating loose-object packing and forcing Git to delta-compress over binary content (which usually fails to compress).
+- Inflate every TxV3 blob, and with it the pack each write stores, and force Git to delta-compress binary content during maintenance (which usually fails to compress).
 - Break canonicalization assumptions: RFC 8785 (JCS) canonicalization is defined over JSON. Mixing in raw bytes requires escaping that is verbose and error-prone.
 - Couple replication of a small metadata change to the cost of moving every binary attached to that document.
 
@@ -104,13 +104,13 @@ This single-key, prefix-tagged convention follows the same spirit as Postgres' `
 
 ### Why SHA-256
 
-SHA-256 is already the canonical hash inside LedgerDB (TxV3 `parent_hash`, document sharding, Git's own SHA-256 mode). Using the same primitive for blob identity avoids a second cryptographic dependency, allows the LFS layer (which natively understands SHA-256 OIDs) to be used unchanged, and aligns with the broader content-addressed-storage convention.
+SHA-256 is already the canonical hash inside LedgerDB (TxV3 `parent_hash` and `tx_hash`, and the `HDSHash` that names document streams; git object names in LedgerDB repositories are SHA-1). Using the same primitive for blob identity avoids a second cryptographic dependency, allows the LFS layer (which natively understands SHA-256 OIDs) to be used unchanged, and aligns with the broader content-addressed-storage convention.
 
 The `sha256:` prefix exists for future-proofing (e.g., a `blake3:` migration), but parsers must reject any non-`sha256:` prefix today.
 
 ## CLI surface
 
-The CLI verbs mirror the existing `ledgerdb doc` family and are grouped under `ledgerdb blob`. All commands take the usual repository-discovery flags.
+The CLI verbs mirror the existing `ledgerdb doc` family and are grouped under `ledgerdb blob`. All commands take the usual repository-discovery flags. None of these commands or flags exists in v0.3.1; this section is the proposed interface.
 
 ### `ledgerdb blob put <file>`
 
@@ -194,7 +194,7 @@ SDKs may offer a convenience method `getWithBlobs()` or `materialize()` that wal
 
 ### Canonicalization
 
-The blob sentinel is, syntactically, a normal JSON object. RFC 8785 (JCS) canonicalization rules apply without modification: key `$blob` is lexicographically the only key (ordering is moot); the digest string contains only `0-9a-f` plus the literal `sha256:` prefix (safely UTF-8); no special escaping beyond standard JCS rules.
+The blob sentinel is, syntactically, a normal JSON object. LedgerDB's canonical form follows RFC 8785 (JCS) except that numbers keep their exact text, and the sentinel contains no numbers, so the rules apply without modification: key `$blob` is lexicographically the only key (ordering is moot); the digest string contains only `0-9a-f` plus the literal `sha256:` prefix (safely UTF-8); no special escaping beyond standard JCS rules.
 
 Therefore the `parent_hash` Merkle chain in TxV3 covers the sentinel byte-for-byte. A blob substitution attack (swap the LFS bytes under the same OID, then serve a tampered document) is detected on `blob get` integrity recheck even though the TxV3 chain alone cannot see it: the TxV3 hash chain attests to the sentinel, not to the bytes, but the sentinel cryptographically commits to the bytes.
 
@@ -234,7 +234,7 @@ The exact set of TxV3 transactions considered depends on the manifest's history 
 
 ### The GC pass
 
-The existing `internal/app/maintenance/` package gains a blob-aware sub-pass. `ledgerdb maintenance gc` performs:
+The existing `internal/app/maintenance/` package gains a blob-aware sub-pass. Today `ledgerdb maintenance gc` runs `git gc` and accepts only `--prune`; with the sub-pass it would perform:
 
 1. **Mark phase**: walk every TxV3 transaction (filtered by history mode), JCS-canonicalize the snapshot, recursively extract `$blob` sentinels, build the live set `L`.
 2. **List phase**: enumerate `blobs/` to obtain the candidate set `C`.
@@ -245,19 +245,19 @@ The existing `internal/app/maintenance/` package gains a blob-aware sub-pass. `l
 
 ### Safety properties
 
-- GC is **single-writer**: it acquires the existing maintenance lock. Concurrent `blob put` will block briefly during the sweep phase.
+- GC is **single-writer**: it holds the exclusive repository lock (`ledgerdb.lock`) that `maintenance gc` already takes. Concurrent `blob put` will block briefly during the sweep phase.
 - GC is **idempotent**: rerunning after a successful run is a no-op.
 - GC is **interruptible**: the sweep phase processes one blob at a time and records progress to `.ledgerdb/gc-progress.json` so an interrupted GC can be resumed.
 - GC **never removes a live blob**: the mark phase is exhaustive within the configured history mode. The grace period covers the window between sentinel write and commit visibility.
 
-Dry run is supported via `ledgerdb maintenance gc --dry-run --blobs-only`, which lists the orphans without committing or pushing.
+A dry run would be `ledgerdb maintenance gc --dry-run --blobs-only` (both flags proposed), which lists the orphans without committing or pushing.
 
 ## Quotas
 
-Per-collection quotas are configured via `ledgerdb collection apply`:
+Per-collection quotas would be configured via `ledgerdb collection apply`, which takes neither flag today:
 
 ```text
-$ ledgerdb collection apply --name contracts \
+$ ledgerdb collection apply contracts \
     --max-blob-size  10MB  \
     --max-blob-total 1GB
 ```
@@ -312,6 +312,8 @@ git lfs push origin main # push blob content for commits being pushed
 git lfs prune            # remove local LFS content not referenced by recent commits
 ```
 
+`ledgerdb sync` and `ledgerdb push` transfer objects with go-git, which runs no git hooks, those of git-lfs included; only a push that falls back to the system git, which happens when go-git cannot authenticate, would run git-lfs's pre-push hook. They would therefore move pointers and `_meta/`, not blob content.
+
 ### Bandwidth tradeoff
 
 JSON-only LedgerDB repositories enjoy very small clone footprints — a million-document repo with median doc size 4 KiB clones in a few hundred MiB after Git delta compression. Adding blobs changes the calculus dramatically:
@@ -332,7 +334,7 @@ Mitigations:
 
 Mirrors (read-only replicas) are first-class Git mirrors plus first-class LFS mirrors. The LFS server should be configured for replication independently of the Git server.
 
-Because blobs are content-addressed and immutable, there is no merge conflict on blob content. Two clients writing the same logical document with different blob references produce a standard TxV3 merge conflict on the document, not on the blobs. Two clients writing the same blob (same bytes → same SHA-256) deduplicate automatically.
+Because blobs are content-addressed and immutable, there is no merge conflict on blob content. Two clients writing the same logical document with different blob references produce an ordinary document conflict, which `ledgerdb sync` reports like any other, not a conflict on the blobs. Two clients writing the same blob (same bytes → same SHA-256) deduplicate automatically.
 
 ## Operational prerequisites
 
@@ -370,7 +372,7 @@ Auth is delegated to `git-lfs`'s standard credential helpers (basic auth via `~/
 
 ### Native blobstore backend
 
-If `git-lfs` proves operationally restrictive — particularly around ACLs, per-blob TTLs, and audit-grade access logging — a native LedgerDB blobstore is a candidate for v0.4+. Candidate designs: direct S3/GCS/Azure SDK integration with a pluggable `BlobBackend` interface; a small purpose-built HTTP service that LedgerDB clients address with a custom protocol.
+If `git-lfs` proves operationally restrictive — particularly around ACLs, per-blob TTLs, and audit-grade access logging — a native LedgerDB blobstore is a candidate for a later release. Candidate designs: direct S3/GCS/Azure SDK integration with a pluggable `BlobBackend` interface; a small purpose-built HTTP service that LedgerDB clients address with a custom protocol.
 
 The decision criterion is operational pain: if more than (say) 30% of production users report a blocker rooted in `git-lfs`, the project revisits. The blob sentinel design is forward compatible with any future backend because it commits to content via SHA-256 alone.
 
@@ -382,7 +384,7 @@ For blobs in the hundreds-of-bytes range (a 200-byte signature blob, a 64-byte s
 { "$blob": "sha256:abc...", "$inline": "base64-encoded-bytes" }
 ```
 
-Not implemented in v0.3 because it complicates JSON parsing on every `doc get` (the parser must walk all `$blob` sentinels to extract inline content even if the caller does not want it); blurs the integrity story (is `$inline` covered by the TxV3 hash chain? technically yes, but mixed semantics are confusing); and the use case is not strong enough today — users with sub-KB binary metadata can encode it inline as a normal JSON string field. The door is left open by reserving the `$inline` key alongside `$blob`.
+Left out of this design because it complicates JSON parsing on every `doc get` (the parser must walk all `$blob` sentinels to extract inline content even if the caller does not want it); blurs the integrity story (is `$inline` covered by the TxV3 hash chain? technically yes, but mixed semantics are confusing); and the use case is not strong enough today — users with sub-KB binary metadata can encode it inline as a normal JSON string field. The door is left open by reserving the `$inline` key alongside `$blob`.
 
 ### Content-type as first-class
 
@@ -402,13 +404,13 @@ Append-mode repositories accumulate blob references indefinitely. For a 10-year-
 
 ## Compatibility and migration
 
-Repositories that predate v0.3 have no `blobs/` tree and no LFS configuration. They are unaffected: the engine does not require LFS to be installed when no blob sentinels are present in any document. The first `blob put` triggers the bootstrap.
+Repositories created before blob support ships have no `blobs/` tree and no LFS configuration. They are unaffected: the engine does not require LFS to be installed when no blob sentinels are present in any document. The first `blob put` triggers the bootstrap.
 
-Documents written before v0.3 contain no `$blob` sentinels. The engine treats `$blob` strictly: the key is reserved going forward. Any pre-v0.3 document that happens to contain a `$blob` key (extremely unlikely; the prefix was undocumented but never reserved) will now be rejected by writes that attempt to round-trip it.
+Releases up to and including v0.3.1 do not reserve `$blob`, so documents written by them carry no sentinels by design. Once blob support ships, the engine treats `$blob` strictly: the key is reserved going forward. Any older document that happens to contain a `$blob` key (extremely unlikely; the prefix was undocumented but never reserved) will then be rejected by writes that attempt to round-trip it.
 
-Pre-v0.3 engines do not understand the sentinel. They will return the document including the `{"$blob":"..."}` JSON object as opaque data. They cannot dereference; they will not corrupt; they will not enforce quotas. This is a graceful read-only degradation.
+Engines without blob support, v0.3.1 included, do not understand the sentinel. They will return the document including the `{"$blob":"..."}` JSON object as opaque data. They cannot dereference; they will not corrupt; they will not enforce quotas. This is a graceful read-only degradation.
 
-The Go, TypeScript, and Python SDKs will gain a `BlobClient` in v0.3:
+The Go and TypeScript SDKs, and the planned Python SDK, would gain a `BlobClient`:
 
 - `BlobClient.Put(reader, opts) -> Digest`
 - `BlobClient.Get(digest, writer, opts) -> error`
@@ -417,9 +419,9 @@ The Go, TypeScript, and Python SDKs will gain a `BlobClient` in v0.3:
 
 ## Summary
 
-LedgerDB v0.3 plans to add binary blob storage via `git-lfs` without modifying the TxV3 protocol. Blobs are content-addressed SHA-256 objects stored in LFS; LedgerDB documents reference them via a single-key sentinel `{"$blob":"sha256:<hex>"}`. The CLI gains a `blob` subcommand family (`put`, `get`, `rm`, `stat`, `ls`); writes validate blob existence; reads return sentinels as-is and require an explicit dereference. GC piggybacks on `ledgerdb maintenance gc` with a mark-and-sweep over the TxV3 transaction set, respecting history mode (append vs amend). Quotas live on the collection. Replication composes the Git protocol with the `git-lfs` protocol; bandwidth amplifies for blob-heavy repos and is mitigated by lazy fetch.
+LedgerDB plans to add binary blob storage via `git-lfs` without modifying the TxV3 protocol. Blobs are content-addressed SHA-256 objects stored in LFS; LedgerDB documents reference them via a single-key sentinel `{"$blob":"sha256:<hex>"}`. The CLI gains a `blob` subcommand family (`put`, `get`, `rm`, `stat`, `ls`); writes validate blob existence; reads return sentinels as-is and require an explicit dereference. GC piggybacks on `ledgerdb maintenance gc` with a mark-and-sweep over the TxV3 transaction set, respecting history mode (append vs amend). Quotas live on the collection. Replication composes the Git protocol with the `git-lfs` protocol; bandwidth amplifies for blob-heavy repos and is mitigated by lazy fetch.
 
-The central virtue is conservatism: it adds the smallest possible surface area to TxV3 (zero — the sentinel is just JSON), reuses Git's own large-file ecosystem, and preserves the verifiability invariants the rest of LedgerDB depends on. The price is an operational dependency on `git-lfs`, judged acceptable for v0.3 and revisited in v0.4 if production feedback demands a native backend.
+The central virtue is conservatism: it adds the smallest possible surface area to TxV3 (zero — the sentinel is just JSON), reuses Git's own large-file ecosystem, and preserves the verifiability invariants the rest of LedgerDB depends on. The price is an operational dependency on `git-lfs`, judged acceptable for the first release with blobs and revisited later if production feedback demands a native backend.
 
 ## See also
 

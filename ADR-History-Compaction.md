@@ -14,7 +14,7 @@ state/<collection>/<aa>/<bb>/DOC_<hash>/
   HEAD, tx/current.txpb         materialized latest document (or tombstone)
 ```
 
-A production team workspace measured over 16 days had 17,032 commits (about 1,065 a day), 4,392 documents and 285k git objects. Most of the weight comes from hot documents of 140 to 260 KB that are rewritten in full up to 400 times while a workflow runs, then never written again. At that rate a fresh clone grows by about 1 GB a year, and every CLI process loads pack indexes proportional to the object count.
+A production team workspace measured over 16 days had 17,032 commits (about 1,065 a day), 4,392 documents and 285k git objects. Most of the weight comes from hot documents of 140 to 260 KB that are rewritten in full up to 400 times while a workflow runs, then never written again. At that rate a fresh clone grows by about 1 GB a year. Before v0.3.0, every CLI process also loaded pack indexes proportional to the object count; the pack reader of v0.3.0 removed that cost ([ADR: Pack reader and one pack per write](ADR-Pack-Storage)).
 
 Shallow clones do not help today. All revisions live in the head tree, so even `git clone --depth 1` downloads every revision ever written.
 
@@ -109,7 +109,7 @@ Compaction is not erasure. Pruned blobs stay reachable from older commits, in ev
 
 - **Rewrite or squash old history (filter-repo, grafts).** This gives the smallest repository, but it breaks every clone, consumers' bootstrap reconciliation, signatures and the audit trail. It is kept only as the last-resort erasure procedure for legacy plaintext data.
 - **Rely on shallow clones alone.** This is ineffective in `append` mode, because every revision is in the head tree.
-- **Use `amend` history mode.** It already bounds the tree to one tx per document, but it is fixed at `init`, keeps per-document history only in commits, and cannot convert existing `append` repositories.
+- **Use `amend` history mode.** It already bounds the tree to one tx per document, but it is fixed at `init`, keeps no history (every write is a parentless commit that replaces `main`), and cannot convert existing `append` repositories.
 - **Archive cold history in a side ref or a second repository.** This keeps `main` small but adds a second source of truth with its own transport and backup paths. `source_commit` already points into `main`'s own history.
 - **Store checkpoint metadata under a new tree root (for example `meta/`).** This is rejected because consumers refuse tree roots other than `documents` and `state` (see [Storage Contract](Stability-Storage-Contract)).
 - **Patch-based writes for hot documents.** They reduce new growth but change client behavior and leave existing history as is. They complement compaction; they do not replace it.

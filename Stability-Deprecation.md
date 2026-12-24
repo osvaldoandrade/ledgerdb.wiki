@@ -4,6 +4,8 @@ LedgerDB is a database. Compatibility matters. This page defines how features ar
 
 It applies to all surfaces covered by the [v1.0 Contract](Stability-V1) — namely CLI commands and flags, public Go SDK types, manifest fields, and the TxV3 wire format — and best-effort to surfaces marked explicitly unstable.
 
+The surfaces listed on the [Storage Contract](Stability-Storage-Contract) page (tree layout, sidecar minimum, CLI JSON, error JSON and exit codes) are frozen already. They only change in additive, opt-in ways; anything else needs a migration plan and is listed under **Storage contract** in the release notes, as that page describes.
+
 ## Policy
 
 When LedgerDB deprecates a feature:
@@ -13,7 +15,7 @@ When LedgerDB deprecates a feature:
    - The name of the deprecated item.
    - The version it will be removed in.
    - The replacement, with a one-line example or a doc link.
-3. The deprecation is documented in the release notes for that version under a clearly marked **Deprecations** heading.
+3. The deprecation is documented in the release notes for that version (its section of `CHANGELOG.md`) under a clearly marked **Deprecations** heading.
 4. The warning **persists for at least one full minor release** before removal.
 5. Removal lands in a subsequent minor release, again called out in the release notes under **Removals**, with a link back to the deprecation announcement.
 
@@ -35,13 +37,13 @@ The same pattern applies to SDK methods, manifest fields, and command names. CLI
 
 ## Suppressing warnings during migration
 
-Deprecation warnings exist to be acted on, not to be permanent log noise. While migrating, callers can suppress them by setting:
+Deprecation warnings exist to be acted on, not to be permanent log noise. While migrating, callers will be able to suppress them by setting:
 
 ```
 LEDGERDB_SUPPRESS_DEPRECATION_WARNINGS=1
 ```
 
-When this variable is truthy (`1`, `true`, `yes`), `slog` deprecation warnings are downgraded to `DEBUG` and will not appear at the default log level. The environment variable is recognised by both the CLI and the public Go SDK.
+No release has deprecated anything yet, so v0.3.1 emits no deprecation warnings and does not read this variable. It ships with the first deprecation: when it is truthy (`1`, `true`, `yes`), `slog` deprecation warnings are downgraded to `DEBUG` and will not appear at the default log level. Both the CLI and the public Go SDK will recognise it.
 
 This is intended as a **temporary** measure for noisy migrations — for example, a CI pipeline that hits a deprecated flag dozens of times per run. Leaving it set permanently is strongly discouraged: you will not see the next round of deprecations, and you will be caught out at the removal release.
 
@@ -70,4 +72,4 @@ If a release breaks you without a corresponding deprecation in a prior release, 
 - [v1.0 Contract](Stability-V1) — the list of surfaces this policy protects.
 - [CLI Reference](SDK-CLI-Reference) — the canonical CLI surface.
 - [Go SDK](SDK-Go-SDK) — the canonical Go SDK surface; `pkg/ledgerdbsdk/errors.go` lists the stable sentinel error set.
-- [GOVERNANCE.md](https://github.com/osvaldoandrade/ledgerdb/blob/main/GOVERNANCE.md) — the RFC process for changes that warrant a deprecation cycle in the first place.
+- [CONTRIBUTING.md](https://github.com/osvaldoandrade/ledgerdb/blob/main/CONTRIBUTING.md) — how changes are proposed and merged; a breaking change carries a `BREAKING CHANGE:` footer that describes the migration.

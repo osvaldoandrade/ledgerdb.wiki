@@ -12,12 +12,14 @@ The rule for every change is the same: **additive and opt-in**. New files, table
 | Stream hash | `HDSHash(collection, docID) = hex(sha256(collection + "/" + docID))`. |
 | Stream paths | `documents/<collection>/DOC_<hash>` (flat) or `documents/<collection>/<hash[0:2]>/<hash[2:4]>/DOC_<hash>` (sharded); the same under `state/`. |
 | Stream files | `HEAD` holds the path, relative to the stream, of the head transaction (`tx/<unixnano>_<op>.txpb` in append mode, `tx/current.txpb` in amend mode). `state/.../tx/current.txpb` always holds the latest state transaction (a snapshot or a tombstone). |
-| Transactions | TxV3 protobuf bytes (see [v1.0 Contract](Stability-V1)); `parent_hash` is the SHA-256 of the parent transaction's stored bytes. Readers ignore `parent_hash` on state entries. Since 2026-12 a put or delete stores the same bytes in the stream and in `state/`, so both paths point to one git blob. |
-| Format detection | A repository without `db.yaml` is detected from the tree: a `DOC_*` directly under a collection means flat, two levels of two hex characters means sharded, and `tx/current.txpb` inside a stream means amend. Consumers may rely on this rule, and the binary applies it too. |
+| Transactions | TxV3 protobuf bytes (see [v1.0 Contract](Stability-V1)); `parent_hash` is the SHA-256 of the parent transaction's stored bytes. Readers ignore `parent_hash` on state entries. Since v0.3.0 a put or delete stores the same bytes in the stream and in `state/`, so both paths point to one git blob. |
+| Format detection | A repository without `db.yaml` is detected from the tree: a `DOC_*` directly under a collection means flat, two levels of two hex characters means sharded, and `tx/current.txpb` inside a stream means amend. Consumers may rely on this rule, and the binary applies it too, to every collection: when collections disagree it refuses to guess (exit 2) and asks for `ledgerdb repair manifest`. |
 
 ## Git object storage
 
-Only the logical content above is contracted, not how git stores it. Since 2026-12 a write stores the objects it creates in one pack (`objects/pack/pack-<sha1>.pack` and `.idx`, the standard version 2 formats; the index is byte-for-byte what `git index-pack` writes) instead of loose files, and compaction merges small packs. Any git implementation reads them. Consumers must not assume that recent objects are loose, and tools that decide when to gc by counting loose objects must count packs as well (`maintenance run --json` reports `pending_objects`).
+Only the logical content above is contracted, not how git stores it. Since v0.3.0 a write stores the objects it creates in one pack (`objects/pack/pack-<sha1>.pack` and `.idx`, the standard version 2 formats; the index is byte-for-byte what `git index-pack` writes) instead of loose files, and compaction merges small packs. Any git implementation reads them. Consumers must not assume that recent objects are loose, and tools that decide when to gc by counting loose objects must count packs as well (`maintenance run --json` reports `pending_objects`).
+
+Compaction runs while other processes read: it publishes the merged pack, then deletes the packs it replaced. On Windows, where a file another process holds open cannot be deleted, it can leave the `.pack` file of a replaced pack without its `.idx`. git and LedgerDB ignore such a file, and when an object is missing they list the pack directory again (LedgerDB, since v0.3.1, for as long as the set of packs keeps changing). A consumer that reads packs with its own code must do both. go-git v5 fails every packed read while such a file exists, so for its own go-git reads LedgerDB hides those files from go-git and reloads the pack indexes for as long as the set of packs keeps changing.
 
 ## SQLite sidecar
 
@@ -41,10 +43,10 @@ The `--json` payloads and exit codes are contracted (see [v1.0 Contract](Stabili
 - `inspect blob --json`;
 - `integrity verify --json`.
 
-Errors are written to stderr as JSON objects with `kind`, `message` and, since 2026-12, `retryable`. Exit codes are `1` internal, `2` validation, `3` not found and `4` conflict. Use `retryable` to decide whether to retry; do not match on message text.
+Errors are written to stderr as JSON objects with `code` (the exit code), `kind`, `message` and, since v0.3.0, `retryable`; sync conflicts add `details` (`docs`, `conflicts_ref`, `local_head`, `remote_head`). Exit codes are `1` internal, `2` validation, `3` not found and `4` conflict. Use `retryable` to decide whether to retry; do not match on message text.
 
-The contract tests in `internal/cli/contract_test.go` freeze these shapes. A change that breaks them fails CI.
+The contract tests in `internal/cli/contract_test.go` freeze these shapes, and those of `init`, `collection apply`, `clone` and `version`. A change that breaks them fails CI.
 
 ## Upgrading consumers
 
-Consumers that pin the binary (for example by its release SHA-256) upgrade deliberately. Each release that touches a surface on this page lists it under **Storage contract** in its release notes, with the consumer-side change needed, if any.
+Consumers that pin the binary (for example by its release SHA-256) upgrade deliberately. Each release that touches a surface on this page lists it under **Storage contract** in its release notes (its section of `CHANGELOG.md`), with the consumer-side change needed, if any. A pinned hash can be checked against the release's `SHA256SUMS.txt` and, since v0.3.1, against its signed build provenance (`gh attestation verify <file> --repo osvaldoandrade/ledgerdb`; README, "Verifying a release").

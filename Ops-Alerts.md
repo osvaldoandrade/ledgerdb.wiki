@@ -5,22 +5,24 @@ This page is a copy-paste PromQL alerting cookbook for LedgerDB deployments. It 
 - the Prometheus endpoint of `ledgerdb index watch --metrics-addr`;
 - the `ledgerdb doctor --json` health report, exported through the node_exporter textfile collector.
 
-Every metric below exists in the current binary. Earlier revisions of this page referenced `ledgerdb_cas_retries_total` and `ledgerdb_loose_objects_count`, which were never exported. Rules built on them could never fire.
+Every `ledgerdb_*` metric of the `index watch` endpoint below is registered by the current binary (`internal/app/index/metrics.go`). `ledgerdb_doctor_status` is produced by the export script on this page, and `up` by Prometheus itself. Earlier revisions of this page referenced `ledgerdb_cas_retries_total` and `ledgerdb_loose_objects_count`, which were never exported. Rules built on them could never fire.
 
 ## Metrics
 
 ### `index watch` endpoint
 
+The endpoint exists only when `index watch` runs with `--metrics-addr` (`auto` binds 127.0.0.1:9090). It refuses a non-loopback address unless `--metrics-allow-public` is also given, so a Prometheus server on another host needs that flag, or an agent on the same host that forwards the samples.
+
 | Metric | Type | Meaning |
 | --- | --- | --- |
 | `ledgerdb_tx_applied_total{collection}` | counter | Transactions applied to the sidecar. |
-| `ledgerdb_sync_errors_total{collection,reason}` | counter | Failed sync passes. The watcher keeps running and retries with backoff. |
+| `ledgerdb_sync_errors_total{collection,reason}` | counter | Failed sync passes. The watcher keeps running and retries with backoff. `reason` is `commit_not_found`, `fetch_unavailable`, `missing_document`, `patch_unsupported`, `state_unavailable`, `merge_unsupported`, `canceled` or `other` (a failed fetch counts as `other`); `collection` is always `_`, because errors are counted per pass. |
 | `ledgerdb_index_last_success_timestamp_seconds` | gauge | Unix time of the last successful sync (0 before the first). |
-| `ledgerdb_replication_lag_seconds` | gauge | Seconds since the index last caught up with the head it observed. It keeps growing while syncs fail. |
-| `ledgerdb_index_sync_duration_seconds` | histogram | Wall time of one sync pass. |
+| `ledgerdb_replication_lag_seconds` | gauge | Seconds since the index last caught up with the head it observed (since the process started, before the first success). It keeps growing while syncs fail. |
+| `ledgerdb_index_sync_duration_seconds` | histogram | Wall time of one sync pass. It uses Prometheus' default buckets, the largest of which is 10 s. |
 | `ledgerdb_index_unique_violations` | gauge | Duplicate keys recorded for `unique` index specs (`ledger_index_violations`). Uniqueness is not enforced at write time. |
-| `ledgerdb_cas_retries_observed_total` | counter | Best effort; writers do not report through the watcher, so this is usually 0. |
-| `up{job="ledgerdb-watch"}` | gauge | Standard liveness. |
+| `ledgerdb_cas_retries_observed_total` | counter | Registered but never incremented: writers do not report through the watcher, so it stays 0. Do not alert on it. |
+| `up{job="ledgerdb-watch"}` | gauge | Recorded by Prometheus for every scrape target; `job` is the name of your scrape job. |
 
 ### Doctor (textfile collector)
 
@@ -48,7 +50,7 @@ groups:
         for: 5m
         labels: {severity: warning}
         annotations:
-          summary: "LedgerDB sidecar has not caught up for 5 minutes"
+          summary: "LedgerDB sidecar has not caught up for 10 minutes"
           description: "Index sync has not succeeded for {{ $value | humanizeDuration }}. SQL readers see stale data."
           runbook_url: "https://runbooks.example.com/ledgerdb#index-stale"
 
@@ -62,11 +64,11 @@ groups:
           runbook_url: "https://runbooks.example.com/ledgerdb#sync-errors"
 
       - alert: LedgerDBSyncSlow
-        expr: histogram_quantile(0.95, sum by (le) (rate(ledgerdb_index_sync_duration_seconds_bucket[15m]))) > 30
+        expr: histogram_quantile(0.95, sum by (le) (rate(ledgerdb_index_sync_duration_seconds_bucket[15m]))) >= 10
         for: 15m
         labels: {severity: info}
         annotations:
-          summary: "LedgerDB index sync p95 above 30s"
+          summary: "More than 5% of LedgerDB index syncs take longer than 10s"
           runbook_url: "https://runbooks.example.com/ledgerdb#sync-slow"
 
       - alert: LedgerDBUniqueViolations
@@ -111,6 +113,10 @@ groups:
           summary: "No LedgerDB doctor report exported for an hour"
 ```
 
+`histogram_quantile` never returns more than the largest finite bucket of the histogram, 10 s here, so a threshold above 10 s could never fire. `LedgerDBSyncSlow` therefore fires when the 95th percentile reaches that bound, which means more than 5% of passes took longer than 10 s.
+
+`LedgerDBSyncErrors` catches failures that alternate with successful passes. A watcher that keeps failing backs off to one attempt a minute, about 0.017 errors per second, which stays below its threshold: `LedgerDBIndexStale` catches that case.
+
 ## Scheduled jobs
 
 Watch the exit codes of the scheduled jobs from [Ops: Maintenance Runbook](Ops-Maintenance-Runbook) with your scheduler's own alerting:
@@ -126,7 +132,7 @@ Watch the exit codes of the scheduled jobs from [Ops: Maintenance Runbook](Ops-M
 ## Validation checklist
 
 - [ ] `promtool check rules ledgerdb.yaml` returns clean.
-- [ ] `curl -s localhost:9090/metrics | grep ledgerdb_index_last_success_timestamp_seconds` shows a recent timestamp.
+- [ ] `curl -s localhost:9090/metrics | grep ledgerdb_index_last_success_timestamp_seconds` shows a recent timestamp (use the address given to `--metrics-addr`; `auto` is 127.0.0.1:9090).
 - [ ] The textfile collector exposes `ledgerdb_doctor_status` for every check.
 - [ ] A test alert reaches the on-call route (temporarily lower a threshold).
 

@@ -1,10 +1,10 @@
 # LedgerDB
 
-LedgerDB is a git-native immutable document database. The data plane is a bare git repository on local disk; every document write is serialized into a TxV3 protobuf blob and committed against `refs/heads/main` under optimistic concurrency control. The `ledgerdb` CLI is the primary surface, with a Go SDK (`pkg/ledgerdbsdk`) and a TypeScript SDK (`@osvaldoandrade/ledgerdb`) on top of it. A SQLite sidecar, maintained by `ledgerdb index watch`, projects the immutable log into per-collection tables for SQL queries. There is no server, no gRPC plane, and no built-in consensus protocol: replication is whatever git already does — `fetch` and `push` over any transport git understands.
+LedgerDB is a git-native immutable document database. The data plane is a bare git repository on local disk; every document write is serialized into a TxV3 protobuf blob and committed against `refs/heads/main` under optimistic concurrency control. The `ledgerdb` CLI is the primary surface, with a Go SDK (`pkg/ledgerdbsdk`) and a TypeScript SDK (`@osvaldoandrade/ledgerdb`) on top of it. A SQLite sidecar, maintained by `ledgerdb index watch`, projects the immutable log into per-collection tables for SQL queries. There is no network server, no gRPC plane, and no built-in consensus protocol: replication is whatever git already does — `fetch` and `push` over any transport git understands — with `ledgerdb sync` replaying local commits on top of the remote when both sides moved.
 
 ## Read by section
 
-The wiki is organized into six sections. Each section has an overview page that explains what the section covers, followed by topical pages that go deep on one idea at a time.
+The wiki is organized into nine sections. The first six each have an overview page that explains what the section covers, followed by topical pages that go deep on one idea at a time; the last three are short sets of topical pages.
 
 The [Get Started](Get-Started-Overview) section walks through installing the CLI, running a single-writer workstation, attaching the SQLite sidecar, layering a distributed topology over git remotes, and putting the whole thing inside a container. Start here if you have never used LedgerDB before.
 
@@ -17,6 +17,12 @@ The [LedgerDB IO](IO-Overview) section is the on-disk and on-wire reference: the
 The [Observability](Observability-Overview) section covers structured logging, the opt-in metrics surface on `index watch`, and the audit log.
 
 The [Performance](Performance-Overview) section reports measured throughput on the hot paths (CAS retries, TxV3 marshalling, sidecar batch flush), explains the tuning knobs that move those numbers, and documents the bench harness.
+
+The Operations section is the runbook for a long-lived workspace: [Maintenance Runbook](Ops-Maintenance-Runbook) (`maintenance run`, `doctor`, backups), [PITR](Ops-PITR), [Replication and HA](Ops-Replication-HA), [Alerts](Ops-Alerts), and the planned [Blobs](Ops-Blobs) design.
+
+The Stability section states what is frozen and how surfaces change: [v1.0 Contract](Stability-V1), [Storage Contract](Stability-Storage-Contract) for tools that read the repository or the sidecar directly, and [Deprecation Policy](Stability-Deprecation).
+
+The Decisions section records design decisions as ADRs: [Pack Reader and One Pack per Write](ADR-Pack-Storage) and [History Compaction](ADR-History-Compaction).
 
 ## Quick paths
 
@@ -32,8 +38,11 @@ The [Performance](Performance-Overview) section reports measured throughput on t
 | I want to call LedgerDB from Node | [TypeScript SDK](SDK-TypeScript-SDK) |
 | I want to know what the TxV3 bytes look like | [TxV3 Format](IO-TxV3-Format) |
 | I want to tune throughput | [Tuning Knobs](Performance-Tuning-Knobs) |
+| I want to keep a workspace healthy for years | [Maintenance Runbook](Ops-Maintenance-Runbook) |
+| I read the repository or sidecar directly | [Storage Contract](Stability-Storage-Contract) |
+| I want the v1.0 stability contract | [v1.0 Contract](Stability-V1) |
 | Something broke and I need to debug | [Observability Overview](Observability-Overview) |
 
 ## Source code and issues
 
-The LedgerDB source lives at [github.com/osvaldoandrade/ledgerdb](https://github.com/osvaldoandrade/ledgerdb). Issues, discussions, and pull requests are accepted on GitHub. The wiki is generated from `wiki/` in the main repository — edits go via PR there.
+The LedgerDB source lives at [github.com/osvaldoandrade/ledgerdb](https://github.com/osvaldoandrade/ledgerdb). Issues, discussions, and pull requests are accepted on GitHub. The wiki lives in its own git repository, `ledgerdb.wiki.git`, as `CONTRIBUTING.md` describes; report a wrong or missing page with an issue.

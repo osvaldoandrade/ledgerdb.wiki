@@ -8,37 +8,40 @@ LedgerDB on a laptop is a single binary (`ledgerdb`) and a directory on disk (th
 
 There are three ways to put `ledgerdb` on your `$PATH`. They all install the same binary; pick the one that fits your machine.
 
-The first is the install script. It clones the repo at `LEDGERDB_REF` (default `main`), auto-detects the CLI package under `./cmd/`, runs `CGO_ENABLED=0 go build -trimpath`, and installs the result to the first writable directory on `$PATH` (or `$HOME/.local/bin` as a fallback). The full rule set is in `install.sh`; the script needs both `git` and `go` available.
+The first is the install script. It fetches the repo at `LEDGERDB_REF` (default `main`; a tag such as `v0.3.1` pins a release), auto-detects the CLI package under `./cmd/`, runs `CGO_ENABLED=0 go build -trimpath` with `-ldflags` that stamp the version, commit and build date into the binary, and installs the result to the first writable directory on `$PATH` (or `$HOME/.local/bin` as a fallback). The full rule set is in `install.sh`; the script needs both `git` and `go` available, and the build needs Go 1.26 or newer.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/osvaldoandrade/ledgerdb/main/install.sh | sh
 ```
 
-The second is npm. The package `@osvaldoandrade/ledgerdb` is a thin wrapper that downloads a prebuilt CLI binary from the matching GitHub Release in its `postinstall` script. The wrapper slots into a Node-centric toolchain; the binary it installs is identical to the one the install script builds.
+The second is npm. The package `@osvaldoandrade/ledgerdb` is a thin wrapper that downloads the prebuilt CLI binary of the matching GitHub Release in its `postinstall` script and checks it against the release's `SHA256SUMS.txt`. The wrapper slots into a Node-centric toolchain; it runs the same CLI that the install script builds from source.
 
 ```bash
 npm install -g @osvaldoandrade/ledgerdb
 ```
 
-The third is `go install`, which builds the CLI from source against your local Go toolchain and writes the binary to `$(go env GOBIN)/ledgerdb` (or `$HOME/go/bin/ledgerdb` if `GOBIN` is unset).
+The third is `go install`, which builds the CLI from source against your local Go toolchain and writes the binary to `$(go env GOBIN)/ledgerdb` (or `$HOME/go/bin/ledgerdb` if `GOBIN` is unset). Like the install script, it needs Go 1.26 or newer, the `go` line of `go.mod`; release binaries are built with Go 1.27.5.
 
 ```bash
 go install github.com/osvaldoandrade/ledgerdb/cmd/ledgerdb@latest
 ```
 
+If you would rather download a binary yourself, each GitHub Release carries the prebuilt binaries with `SHA256SUMS.txt`, a CycloneDX SBOM per binary, and signed SLSA build provenance that `gh attestation verify <file> --repo osvaldoandrade/ledgerdb` checks. The README's "Verifying a release" section has the commands.
+
 After any of the three, confirm the binary is on `$PATH`.
 
 ```bash
+ledgerdb --version
 ledgerdb --help
 ```
 
-The top-level help lists every subcommand the CLI exposes: `init`, `clone`, `status`, `push`, `collection`, `schema`, `migrate`, `doc`, `index`, `inspect`, `maintenance`, `integrity`, `stats`, `diff`, `backup`, `restore`, `truncate`, `query`, `repl`. They are all registered in `internal/cli/root.go:71`.
+`--version` prints the version stamped into the binary (`ledgerdb version --json` adds the commit and the build date). The top-level help lists every subcommand the CLI exposes: `init`, `clone`, `status`, `push`, `sync`, `collection`, `schema`, `migrate`, `doc`, `index`, `inspect`, `maintenance`, `integrity`, `doctor`, `repair`, `stats`, `diff`, `backup`, `restore`, `truncate`, `query`, `repl`, `serve`, `version`, plus Cobra's own `completion` and `help`. Most are registered in `newRootCmd` (`internal/cli/root.go`); `sync`, `serve`, `doctor`, `repair` and `version` register themselves from their own files through `registerCommand` (`internal/cli/registry.go`).
 
 ## 2. Initialize a bare repo
 
-`ledgerdb init` creates an empty bare git repository plus a `manifest.json` describing the database. Two choices matter at init time: the stream layout and the history mode.
+`ledgerdb init` creates an empty bare git repository plus a `db.yaml` manifest describing the database. Two choices matter at init time: the stream layout and the history mode.
 
-The stream layout controls how document directories are spread across the filesystem. `flat` (the legacy default) puts every document under `collections/<name>/<doc_id>/`. `sharded` (the current default in `internal/domain/config.go:15`) hashes the doc id and splits it into a deep directory tree so that one collection with millions of documents does not create one filesystem directory with millions of entries. Use `sharded` unless you have a strong reason; the filesystem performance difference is large and shows up early.
+The stream layout controls how document directories are spread across the git tree. Both layouts name the directory of a document `DOC_<hash>`, where `<hash>` is the SHA-256 of `<collection>/<doc_id>`. `flat` (the legacy default) puts every document directly under `documents/<name>/`. `sharded` (the current default in `internal/domain/config.go:15`) adds two levels of two-hex-digit prefixes of that hash (`documents/<name>/ab/cd/DOC_<hash>/`) so that one collection with millions of documents does not live in one git tree with millions of entries, which every write to the collection would rewrite. Use `sharded` unless you have a strong reason; the performance difference is large and shows up early.
 
 The history mode is the durability story for old transactions. `append` (the current default) keeps every TxV3 blob ever written to a stream — full audit history, full revertability. `amend` keeps only the latest transaction per document and rewrites the stream on each write — smaller repo, no history. `append` is the right default; `amend` is for caches and ephemeral state.
 
@@ -50,7 +53,7 @@ ledgerdb init \
   --history-mode append
 ```
 
-The repo directory now contains a bare git layout (`HEAD`, `objects/`, `refs/`, `config`, `description`, hook stubs) and a `manifest.json` at the work-tree root with the name, version, layout, and history mode you chose. Confirm with `ledgerdb status`:
+The repo directory now contains a bare git layout (`HEAD`, which points at `refs/heads/main`, `objects/`, `refs/`, `config`) and, next to it, a `db.yaml` with the name, manifest version, layout, history mode and creation time. `init` also sets `gc.auto=0` in `config`, so git never starts a gc on its own while LedgerDB writes. `db.yaml` is not versioned by git: a clone without it detects the layout and history mode from the documents, and `ledgerdb clone` writes one for you. Confirm with `ledgerdb status`:
 
 ```bash
 ledgerdb --repo ./ledgerdb.git status
@@ -58,7 +61,7 @@ ledgerdb --repo ./ledgerdb.git status
 
 The status output prints the path, whether the repo is bare, the current `HEAD` (empty until the first commit), and the manifest fields. The implementation is at `internal/app/repo/status_service.go`.
 
-If you intend to push this repo to a remote later, you can pass `--remote <url>` at init time and the URL is wired into `origin` immediately. The wiring code is `internal/infra/gitrepo/remote.go:12`. You can also wire it after the fact with `git -C ./ledgerdb.git remote add origin <url>`.
+If you intend to push this repo to a remote later, you can pass `--remote <url>` at init time and the URL is wired into `origin` immediately. The wiring code is `SetRemote` in `internal/infra/gitrepo/remote.go`. You can also wire it after the fact with `git -C ./ledgerdb.git remote add origin <url>`.
 
 ## 3. Apply a collection schema
 
@@ -91,9 +94,11 @@ ledgerdb --repo ./ledgerdb.git collection apply tasks \
   --indexes "status,assignee"
 ```
 
-The command writes `collections/tasks/schema.json` and `collections/tasks/indexes.json` into the repo, commits them, and (by default) auto-pushes to `origin` if one is configured. The implementation lives at `internal/app/collection/` and is invoked through `internal/cli/commands.go:119`. Indexes are materialized later by the SQLite sidecar; the spec is just metadata at this stage.
+The command writes `collections/tasks/schema.json` and `collections/tasks/indexes.json` into the repository directory, next to `db.yaml`. They are plain files, not commits: git history does not carry them, so neither a push nor a clone does, and every clone that needs the collection applies it as well (`ledgerdb backup` archives them). The implementation lives at `internal/app/collection/` and is invoked through `internal/cli/cmd_collection.go`. Indexes are materialized later by the SQLite sidecar; the spec is just metadata at this stage.
 
-The `--indexes` flag accepts the bare comma-separated form for simple single-field indexes (`"status,assignee"`) or a JSON array for composite and unique indexes (`'[{"name":"by_status_assignee","fields":["status","assignee"]},{"name":"by_title","fields":["title"],"unique":true}]'`). Composite-with-unique support landed in commit `cdc4a85`.
+Writes are not checked against the schema unless the collection enforces it. Add `--enforce-schema` to `collection apply` and every `put`, `patch` and `revert` in the collection is validated against the schema, a violation failing with exit code 2. The setting is stored in `collections/tasks/policy.json`, and re-applying the schema without the flag keeps it.
+
+The `--indexes` flag accepts the bare comma-separated form for simple single-field indexes (`"status,assignee"`) or a JSON array for composite and unique indexes (`'[{"name":"by_status_assignee","fields":["status","assignee"]},{"name":"by_title","fields":["title"],"unique":true}]'`). Composite-with-unique support landed in commit `cdc4a85`. A `unique` spec is not enforced at write time: the sidecar records duplicate keys in its `ledger_index_violations` table instead of failing.
 
 ## 4. Write a document
 
@@ -104,7 +109,7 @@ ledgerdb --repo ./ledgerdb.git doc put tasks task_0001 \
   --payload '{"title":"Ship v1","status":"todo","priority":"high"}'
 ```
 
-The response carries three identifiers: the git commit hash, the TxV3 hash, and the ULID-shaped tx id. The implementation lives at `internal/app/doc/put_service.go` and is wired in `internal/cli/commands.go:163`. Internally the service canonicalizes the JSON (`internal/infra/canonicaljson/`), encodes a TxV3 protobuf (`internal/infra/txv3/`), hashes it with SHA-256 (`internal/infra/hash/`), writes the blob to git, updates the `state/tasks/...` materialization, and CASes `refs/heads/main` (`mainRefName` at `internal/infra/gitrepo/tx_store.go:30`) from the previous head to the new commit.
+The response carries three identifiers: the git commit hash, the TxV3 hash, and the ULID-shaped tx id. The implementation is `PutService` in `internal/app/doc/service.go`, wired in `internal/cli/cmd_doc.go`. Internally the service canonicalizes the JSON (`internal/infra/canonicaljson/`), encodes a TxV3 protobuf (`internal/infra/txv3/`), hashes it with SHA-256 (`internal/infra/hash/`), writes the blob to git, updates the `state/tasks/...` materialization, and CASes `refs/heads/main` (`mainRefName` at `internal/infra/gitrepo/tx_store.go:30`) from the previous head to the new commit. The objects of one write go into a single new pack file, and the ref moves with git's lock-file protocol; under the default `--durability full`, both are on stable storage before the command returns.
 
 Add `--json` to the global flags if you want the response as a single JSON object — useful when scripting.
 
@@ -121,11 +126,11 @@ ledgerdb --json --repo ./ledgerdb.git doc put tasks task_0001 \
 ledgerdb --repo ./ledgerdb.git doc get tasks task_0001
 ```
 
-The default output is the JSON payload. With `--json` you also get the originating tx hash, tx id, and op code (`put`, `patch`, `delete`, `merge`, `revert`). The implementation is `internal/app/doc/get_service.go` and the writer is `writeGetResult` at `internal/cli/commands.go:942`.
+The default output is the JSON payload. With `--json` the payload comes under `doc`, next to the `tx_hash`, `tx_id` and `op` of the state entry it was read from: `put` after a put, and `merge` after a patch, because a patch keeps its RFC 6902 operations in the document's stream and stores the merged document in `state/` (so its hash differs from the one `doc patch` printed). A deleted document fails with `document deleted` and exit code 3. The implementation is `internal/app/doc/get_service.go` and the writer is `writeGetResult` in `internal/cli/cmd_doc.go`.
 
 ## 6. Patch a document
 
-`ledgerdb doc patch <collection> <doc_id>` applies an RFC 6902 JSON Patch and writes a new transaction. The next `get` returns the patched state; the doc log carries one entry per `put`, `patch`, `delete`, or `revert`.
+`ledgerdb doc patch <collection> <doc_id>` applies an RFC 6902 JSON Patch and writes a new transaction. The next `get` returns the patched state; the doc log carries one entry per write: `put`, `patch` or `delete` (a `revert` is recorded as a `put` of the earlier version, or as a `delete` when it reverts to a tombstone).
 
 ```bash
 ledgerdb --repo ./ledgerdb.git doc patch tasks task_0001 \
@@ -135,7 +140,7 @@ ledgerdb --repo ./ledgerdb.git doc patch tasks task_0001 \
 ledgerdb --repo ./ledgerdb.git doc get tasks task_0001
 ```
 
-The patch service is `internal/app/doc/patch_service.go`. It re-reads the current state, applies the patch in memory (`internal/infra/jsonpatch/`), re-validates against the schema, and commits the resulting transaction with `Op = patch` and a `ParentHash` pointing at the prior tx. The state tree is updated to the new full snapshot.
+The patch service is `internal/app/doc/patch_service.go`. It re-reads the current state, applies the patch in memory (`internal/infra/jsonpatch/`), validates the result against the schema when the collection enforces one, and commits the resulting transaction with `Op = patch` and a `ParentHash` pointing at the prior tx. The state tree is updated to the new full snapshot, stored as a `merge` transaction.
 
 ## 7. Read the history
 
@@ -145,9 +150,9 @@ The patch service is `internal/app/doc/patch_service.go`. It re-reads the curren
 ledgerdb --repo ./ledgerdb.git doc log tasks task_0001
 ```
 
-Each line is `<tx_hash> <tx_id> <parent_hash> <unix_nano_timestamp> <op>`. The chain reads as `put -> patch -> patch`, with each entry's `parent_hash` matching the previous entry's `tx_hash`. Verifying that the chain is intact is what `ledgerdb integrity verify` does; it recomputes every hash from genesis to head and reports any drift.
+Each line is `<tx_hash> <tx_id> <parent_hash> <unix_nano_timestamp> <op>`. After the steps above it prints four lines, newest first: the two patches, then the two puts from step 4 (the first put has an empty `parent_hash`). Read from the bottom, the chain is `put -> put -> patch -> patch`, each entry's `parent_hash` matching the `tx_hash` of the line below it. Verifying that the chain is intact is what `ledgerdb integrity verify` does; it recomputes every hash from genesis to head and reports any drift.
 
-For long histories, the log supports cursor pagination (landed in `ec88eb6`): pass `--limit N --cursor <opaque>` and the next page's cursor is returned in the response when there are more entries. The implementation is `internal/app/doc/log_service.go` (`LogPaginated`).
+For long histories, the log supports cursor pagination (landed in `ec88eb6`): pass `--limit N` (default 100), and `--cursor <opaque>` for the pages after the first; when there are more entries, the response carries the next cursor (a `next-cursor:` line, or `next_cursor` with `--json`). The implementation is `internal/app/doc/log_service.go` (`LogPaginated`).
 
 ## 8. What just happened
 
@@ -160,26 +165,26 @@ sequenceDiagram
   participant Repo as ./ledgerdb.git
 
   You->>Service: doc put tasks task_0001 {...}
-  Service->>Service: canonicalize JSON, validate vs schema
+  Service->>Service: canonicalize JSON, validate if the schema is enforced
   Service->>TxV3: encode Tx{Op=put, Snapshot, ...}
   TxV3-->>Service: bytes
-  Service->>Git: write blob, update state/tasks/.../doc_id
+  Service->>Git: write one pack, update documents/ and state/
   Service->>Git: CAS refs/heads/main old -> new
   Git->>Repo: commit + ref update
   Repo-->>Service: commit hash
   Service-->>You: commit, tx_hash, tx_id
 
   You->>Service: doc get tasks task_0001
-  Service->>Git: read state/tasks/.../doc_id from HEAD tree
+  Service->>Git: read state/tasks/.../DOC_hash from HEAD tree
   Git-->>Service: payload bytes
   Service-->>You: payload JSON
 ```
 
-Three actors, one bare repo on disk, two filesystem reads on a `get`, one commit and one ref-update on a `put`. There is no network step (assuming no remote configured), no second process, no journal beyond the git WAL.
+Three actors, one bare repo on disk, two filesystem reads on a `get`, one commit and one ref-update on a `put`. There is no network step (assuming no remote configured) and no second process. Git keeps no write-ahead log: the objects of the write land in one new pack file, and the ref moves through `refs/heads/main.lock` and a rename, the lock-file protocol git itself uses.
 
 ## 9. A Go SDK example
 
-For Go services the typed SDK is shorter and avoids the CLI's argument parsing and JSON I/O. The package is `github.com/osvaldoandrade/ledgerdb/pkg/ledgerdbsdk`. The shape is `Open(ctx, cfg)` → `Get`/`Put`/`Patch`/`Delete`/`Log` → `Close`. Everything goes through the same `internal/infra/gitrepo.Store` the CLI uses; there is no extra process or socket.
+For Go services the typed SDK is shorter and avoids the CLI's argument parsing and JSON I/O. The package is `github.com/osvaldoandrade/ledgerdb/pkg/ledgerdbsdk`. The shape is `Open(ctx, cfg)` → `Get`/`Put`/`Patch`/`Delete`/`Log` → `Close`. Everything goes through the same `internal/infra/gitrepo.Store` the CLI uses; there is no extra process or socket. Unlike the CLI, the SDK defaults to `ordered` durability (a crash never corrupts the repository, but a power loss may lose the last acknowledged writes); set `cfg.Durability = ledgerdbsdk.DurabilityFull` where every acknowledged write must survive a power loss.
 
 ```go
 package main
@@ -225,9 +230,9 @@ Run it against the same bare repo from the same shell:
 go run ./your-tool
 ```
 
-The `Open` call resolves the manifest from `manifest.json` (`pkg/ledgerdbsdk/client.go:138`), picks up the stream layout and history mode from it, and constructs the underlying git store with the matching options. If `cfg.AutoWatch` is true, `Open` also opens the SQLite sidecar and starts the watch loop — that path is covered in [Run With Sidecar Index](Get-Started-Run-With-Sidecar-Index).
+The `Open` call resolves the manifest the way the CLI does — `db.yaml` when it exists, otherwise the layout and history mode detected from the documents (`loadManifest` in `pkg/ledgerdbsdk/client.go`) — and constructs the underlying git store with the matching options. `Open` also opens the SQLite sidecar at `cfg.Index.DBPath`, which defaults to `<repo>/index.db` and is created if it does not exist; `ledgerdbsdk.New` returns a client without it. If `cfg.AutoWatch` is true, `Open` starts the watch loop as well — that path is covered in [Run With Sidecar Index](Get-Started-Run-With-Sidecar-Index).
 
-`Client.Query(ctx, sql, args...)` runs SQL against the sidecar (`pkg/ledgerdbsdk/index.go:75`). It returns a standard `*sql.Rows`, so the rest of your code reads like any `database/sql` consumer. For paginated reads use `Client.QueryPaginated`, which enforces an `ORDER BY` and appends `LIMIT`/`OFFSET` for you.
+`Client.Query(ctx, sql, args...)` runs SQL against the sidecar (`pkg/ledgerdbsdk/index.go`). It returns a standard `*sql.Rows`, so the rest of your code reads like any `database/sql` consumer. For paginated reads use `Client.QueryPaginated`, which enforces an `ORDER BY` and appends `LIMIT`/`OFFSET` for you.
 
 ## 10. Where to go next
 
@@ -235,23 +240,23 @@ You now have a single-node LedgerDB running locally and you have seen one docume
 
 If you want SQL queries instead of just key-value reads, read [Run With Sidecar Index](Get-Started-Run-With-Sidecar-Index). It walks `ledgerdb index sync` and `ledgerdb index watch` end to end.
 
-If you want a second machine reading and writing the same database, read [Run Distributed](Get-Started-Run-Distributed). It walks the git-remote sync model, the optimistic CAS, and the conflict-resolution path.
+If you want a second machine reading and writing the same database, read [Run Distributed](Get-Started-Run-Distributed). It walks the git-remote sync model, `ledgerdb sync`, the optimistic CAS, and the conflict-resolution path.
 
 If you want to run the watch loop as a long-lived process inside a container, read [Run In Docker](Get-Started-Run-In-Docker). The page presents a minimal Dockerfile that builds the CLI and runs `index watch` against a mounted volume.
 
-For backup and restore (`ledgerdb backup`, `ledgerdb restore`, landed in `8842571`), the REPL (`ledgerdb repl`, landed in `a7b784c`), or `EXPLAIN QUERY PLAN` against the sidecar (`ledgerdb query explain`, also `a7b784c`), see the operations chapter. They are not in scope for this page.
+For backup and restore (`ledgerdb backup`, `ledgerdb restore`, landed in `8842571`), the REPL (`ledgerdb repl`, landed in `a7b784c`), or `EXPLAIN QUERY PLAN` against the sidecar (`ledgerdb query explain`, also `a7b784c`), see the operations chapter. A repository you keep for months also wants `ledgerdb maintenance run` on a schedule and `ledgerdb doctor` in your monitoring; [Maintenance Runbook](Ops-Maintenance-Runbook) covers both. They are not in scope for this page.
 
 ## 11. Troubleshooting
 
 Three problems account for almost every local-run failure.
 
-The first is `manifest not found` on any non-init command. The CLI loads the manifest in `PersistentPreRunE` (`internal/cli/root.go:53`) for every subcommand except `init`, `clone`, and `restore`. If you forget `--repo <path>` and you are not in the repo directory, the default `.` does not contain a manifest and the command fails fast. The fix is to pass `--repo` explicitly or `cd` into the repo first.
+The first is `open git repo: repository does not exist` (exit code 1) on any command that needs a repository. `--repo` defaults to `.`, so if you forget `--repo <path>` and you are not in the repo directory, there is no repository to open and the command fails fast. The fix is to pass `--repo` explicitly or `cd` into the repo first. A missing `db.yaml` on its own is not an error: the manifest load in `PersistentPreRunE` (`internal/cli/root.go`) then detects the layout and history mode from the documents, and only asks for `ledgerdb repair manifest` when the collections disagree.
 
-The second is `remote ahead; sync required` (`internal/domain/errors.go:6`). It only fires when a remote is configured and a concurrent write happened. The CLI exits with code `4` (`ExitConflict`). The fix is `git -C <repo> fetch origin && git -C <repo> reset --hard origin/main` if you want to discard local work, or read [Run Distributed](Get-Started-Run-Distributed) for a more careful merge path.
+The second is a sync conflict, which only happens when a remote is configured. `ledgerdb push` fails with `remote ahead; sync required` (`ErrSyncConflict` in `internal/domain/errors.go`) when origin has commits that local `main` lacks; a write with auto-sync, or `ledgerdb sync`, fails with `sync conflict: ... changed both locally and remotely` when the same document changed on both sides. Both exit with code `4` (`ExitConflict`). Run `ledgerdb --repo <repo> sync`: it replays local commits on top of the remote and pushes them, and when a document changed on both sides it stops, keeps the local commits under `refs/ledgerdb/conflicts/<timestamp>`, and lets you choose `--on-conflict theirs` or `--on-conflict ours`. [Run Distributed](Get-Started-Run-Distributed) walks through both cases.
 
-The third is a `go build` failure during `install.sh`. The script needs both `git` and `go` on `$PATH` and a Go version recent enough to build the codebase (Go 1.22+). If `go install` fails for the same reason, check `go version` and upgrade if needed.
+The third is a `go build` failure during `install.sh`. The script needs both `git` and `go` on `$PATH` and a Go version recent enough to build the codebase: Go 1.26 or newer, which a Go 1.21 or later `go` command downloads by itself under the default `GOTOOLCHAIN=auto`. If `go install` fails for the same reason, check `go version` and `go env GOTOOLCHAIN`, and upgrade if needed.
 
-Beyond these, `ledgerdb integrity verify --deep` is the diagnostic of last resort. It rehydrates every document by replaying its tx chain and reports any hash mismatch. The implementation is `internal/app/integrity/verify_service.go`.
+Beyond these, `ledgerdb doctor` is the first health check: it inspects the repository without changing it, prints one line per check, and exits 0, 1 or 2 (ok, warn, critical). `ledgerdb integrity verify --deep` is the diagnostic of last resort. It verifies the hash chain of every document stream, replays every patch, and reports any document whose `state/` snapshot differs from the rebuilt one (`state_mismatch`). The implementation is `internal/app/integrity/verify_service.go`.
 
 ## See also
 
