@@ -13,7 +13,7 @@ ledgerdb repl              # interactive against stdin
 ledgerdb repl --script <path>   # batch read from a file, no prompt, exit at EOF
 ```
 
-In interactive mode the REPL prints `LedgerDB REPL. Type \h for help, \q or exit to quit.` once and then loops with the prompt `ledgerdb> ` (or `<repo-path>> ` if `--repo` is not `.`). In script mode it suppresses the banner and the prompt, reads each non-empty line, and dispatches it the same way. There is no comment syntax: a line that starts with `#` fails as an unknown command. Script mode is the right shape for migrations driven by a versioned set of commands or for repeatable demos.
+In interactive mode the REPL prints `LedgerDB REPL. Type \h for help, \q or exit to quit.` once and then loops with the prompt `ledgerdb> ` (or `<repo-path>> ` if `--repo` is not `.`). In script mode it suppresses the banner and the prompt, reads each non-empty line, and dispatches it the same way. There is no comment syntax: a line that starts with `#` fails as an unknown command. Script mode is the right shape for migrations driven by a versioned set of commands or for repeatable demos. `repl` itself takes no arguments: a script path given without `--script` (`ledgerdb repl ./bootstrap.repl`) fails with exit code 2 (`validation`) before the REPL starts.
 
 The REPL inherits two of its parent's persistent flags. `--repo` and `--json`, as given on the outer invocation, are captured at the REPL's entry and re-prepended to every inner command unless the user already supplied that flag. The implementation lives in `replInheritedArgs`; the helper `replArgsContainFlag` is the textual check that prevents double-prepending. Every other global flag (`--sync`, `--durability`, `--sign`, `--sign-key`, `--log-level`, `--log-format`) starts again from its default, or from its `LEDGERDB_*` environment variable, on every line, whatever the outer invocation said: `ledgerdb --sync=false repl` still auto-syncs each write, and `ledgerdb --sign repl` writes unsigned commits. Set the environment variable (`LEDGERDB_AUTO_SYNC=false`, `LEDGERDB_GIT_SIGN=true`) or repeat the flag on the line. Because the dispatch builds a fresh `newRootCmd()` each iteration, the inner commands see a clean cobra state — no leftover flags from the previous line, no cobra "command already executed" complaints.
 
@@ -90,7 +90,7 @@ Script mode is the right shape for repeatable seeds, smoke tests, and demos. The
 ledgerdb query explain "<sql>" [--db <path>]
 ```
 
-`--db` defaults to `<repo>/index.db` (the default the Go and TypeScript SDKs use; `index sync` and `index watch` have no default and require `--db`). The query must be a single string argument; the surrounding shell is responsible for quoting it. Output is either the rendered tree (default) or a JSON array of `{ id, parent, detail }` rows (with `--json`).
+`--db` defaults to `<repo>/index.db` (the default the Go and TypeScript SDKs use; `index sync` and `index watch` have no default and require `--db`). The query must be a single string argument; the surrounding shell is responsible for quoting it. An unquoted query that the shell splits into several arguments fails with `accepts 1 arg(s), received <n>` and exit code 2 (`validation`). Output is either the rendered tree (default) or a JSON array of `{ id, parent, detail }` rows (with `--json`).
 
 ### What the plan looks like
 

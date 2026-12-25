@@ -97,7 +97,7 @@ flowchart LR
     HEAD[HEAD] --> Tx2A
 ```
 
-Writer A loads head = `tx1` and submits `tx2a` with `parent_hash = sha256(tx1)`. Writer B loads head = `tx1` at the same moment and submits `tx2b` with the same parent hash. Both CAS attempts target `refs/heads/main`; whichever lands first wins. Suppose A wins. B's retry reloads the base tree, sees that the stream head is now `tx2a`, computes that `tx2a != tx1 == B.ParentHash`, and returns `ErrHeadChanged` to the calling application (exit code 4, `retryable: true`, from the CLI).
+Writer A loads head = `tx1` and submits `tx2a` with `parent_hash = sha256(tx1)`. Writer B loads head = `tx1` at the same moment and submits `tx2b` with the same parent hash. Both CAS attempts target `refs/heads/main`; whichever lands first wins. Suppose A wins. B's retry reloads the base tree, sees that the stream head is now `tx2a`, computes that `tx2a != tx1 == B.ParentHash`, and returns `ErrHeadChanged` to the calling application (exit code 4, `retryable: true`, from the CLI; `ledgerdbsdk.ErrHeadChanged` from the Go SDK).
 
 In the diagram, the dotted line from `tx1` to `tx2b` is the parent-hash relationship that B believed in. The tree never accepted `tx2b`, so it has no on-disk presence: a write stages its blobs in memory and publishes them, as one pack, only once it holds the ref lock and its compare succeeded, so B's losing write leaves nothing in the object database. No `HEAD` file points at `tx2b` and no `tx/` directory references it. (A signed write publishes its objects before it takes the ref lock, so with `--sign` a losing write can leave unreachable objects behind, which garbage collection removes.)
 

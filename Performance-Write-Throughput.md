@@ -121,7 +121,7 @@ Only separate processes race this way. Inside one process, every local operation
 
 Two benches exercise this layer directly.
 
-`BenchmarkFixedBackoffSchedule` and `BenchmarkJitteredBackoffSchedule` in `internal/infra/gitrepo/tx_store_bench_test.go` measure the wait pattern in isolation, without surrounding Git operations. Both sum a delay for each of the five attempts, so the fixed schedule reports 775 ms (25 + 50 + 100 + 200 + 400), including a 400 ms delay that the write loop never sleeps because it gives up after the fifth attempt; the jittered schedule averages to roughly half of its total. They report `worst_us` / `sample_us` as `b.ReportMetric` values. These benches are useful for understanding the bound, not for measuring throughput.
+`BenchmarkFixedBackoffSchedule` and `BenchmarkJitteredBackoffSchedule` in `internal/infra/gitrepo/tx_store_bench_test.go` measure the wait pattern in isolation, without surrounding Git operations. Both sum the four sleeps between a write's five attempts, so the fixed schedule reports 375 ms (25 + 50 + 100 + 200); the jittered schedule averages to roughly half of that. They report `worst_us` / `sample_us` as `b.ReportMetric` values. `TestCASWaitIsBounded` in the same file fails when the number of attempts or that 375 ms bound changes. These benches are useful for understanding the bound, not for measuring throughput.
 
 `BenchmarkCASContention` in `internal/infra/gitrepo/tx_store_concurrency_test.go:352-410` is the one that matters operationally. It uses `b.RunParallel` to drive concurrent writers against a single shared `doc_id`, with the repository cache disabled and a `cascadeRetryCounter` recording every lost CAS attempt:
 
@@ -191,7 +191,7 @@ The path to published throughput numbers is Epic [#8](https://github.com/osvaldo
 - [Performance Read And Query](Performance-Read-And-Query)
 - [Performance Tuning Knobs](Performance-Tuning-Knobs)
 - [Performance Bench Harness](Performance-Bench-Harness)
-- [Observability Metrics](Observability-Metrics) — `index watch` exports a `ledgerdb_cas_retries_observed_total` counter, but writers do not report to the watcher and nothing increments it in v0.3.1; count the write failures with exit code 4 and `retryable: true` in the application instead.
+- [Observability Metrics](Observability-Metrics) — `index watch` exports a `ledgerdb_cas_retries_observed_total` counter, but writers do not report to the watcher: it is deprecated, always 0, and removed in v0.5.0. Count the write failures with exit code 4 and `retryable: true` in the application instead.
 - `bench/writes_test.go` — the end-to-end write bench.
 - `bench/cli_test.go` — `BenchmarkCLIDocPut`, one CLI process per write.
 - `internal/infra/gitrepo/durability_test.go` — `BenchmarkPutTxDurability`, the store's write path at each durability level.

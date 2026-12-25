@@ -111,7 +111,7 @@ func BenchmarkFixedBackoffSchedule(b *testing.B)
 func BenchmarkJitteredBackoffSchedule(b *testing.B)
 ```
 
-Measure the cumulative wait across all CAS attempts under the fixed and jittered schedules. Both report custom metrics (`worst_us` and `sample_us` respectively) via `b.ReportMetric`. They sum a delay for each of the five attempts, one more than the write loop sleeps (it gives up after the fifth attempt), so the fixed schedule's 775 ms overstates the real bound of 375 ms. Useful for understanding the retry-budget bound, not for measuring throughput.
+Measure the cumulative wait across all CAS attempts under the fixed and jittered schedules. Both report custom metrics (`worst_us` and `sample_us` respectively) via `b.ReportMetric`. They sum the four sleeps between a write's five attempts, so the fixed schedule reports the real bound of 375 ms, and `TestCASWaitIsBounded` in the same file fails when the number of attempts or that bound changes. Useful for understanding the retry-budget bound, not for measuring throughput.
 
 ### `internal/infra/gitrepo/tx_store_concurrency_test.go` — CAS contention
 

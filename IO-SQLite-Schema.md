@@ -175,7 +175,7 @@ Reset runs when the indexer's `LastCommit` references a commit that no longer ex
 
 ## `ledgerdb query explain`
 
-The CLI command at `internal/cli/cmd_query_explain.go:25-103` is a thin wrapper around `EXPLAIN QUERY PLAN`. It opens the sidecar read-only (`file:<path>?mode=ro`, `<repo>/index.db` unless `--db` says otherwise), runs `EXPLAIN QUERY PLAN <user-sql>`, and prints the plan as an indented tree, or, with `--json`, as an array of `{"id", "parent", "detail"}` objects.
+The CLI command at `internal/cli/cmd_query_explain.go:26-108` is a thin wrapper around `EXPLAIN QUERY PLAN`. It opens the sidecar read-only (`file:<path>?mode=ro`, `<repo>/index.db` unless `--db` says otherwise), runs `EXPLAIN QUERY PLAN <user-sql>`, and prints the plan as an indented tree, or, with `--json`, as an array of `{"id", "parent", "detail"}` objects.
 
 The reason this is the right primitive is that all the sidecar's query intelligence is just SQLite. There is no LedgerDB query planner; there is no override of how SQLite picks indexes. Whether a query uses an index, scans a table, or relies on an automatic covering index is entirely SQLite's decision, and `EXPLAIN QUERY PLAN` is the standard way to see what it picked. An operator who has declared a composite index on `(status, created_at)` and wants to confirm that a query `WHERE status='ACTIVE' AND created_at > ?` uses it just runs:
 
@@ -193,7 +193,7 @@ The sidecar is a regular SQLite file. Any consumer can open it with any SQLite d
 
 The bytes of an empty sidecar are not part of the contract. They changed in 0.3.0 (WAL mode and the new tables) and change with every SQLite upgrade, because the file header records the version of the library that wrote it. A consumer that needs to know whether a sidecar is empty should check that it holds no documents rather than compare a hash or a size.
 
-The sidecar file lives wherever the operator put it. `index sync` and `index watch` require `--db`; `query explain` defaults to `<repo>/index.db` (`resolveSidecarPath` at `internal/cli/cmd_query_explain.go:51-59`), as does the Go SDK's `DefaultConfig`. It is reasonable to keep the sidecar inside the repo directory for single-machine use and outside the repo for shared-storage deployments where the git repo is on a slow filesystem and the sidecar is on a faster one.
+The sidecar file lives wherever the operator put it. `index sync` and `index watch` require `--db`; `query explain` defaults to `<repo>/index.db` (`resolveSidecarPath` at `internal/cli/cmd_query_explain.go:56-64`), as does the Go SDK's `DefaultConfig`. It is reasonable to keep the sidecar inside the repo directory for single-machine use and outside the repo for shared-storage deployments where the git repo is on a slow filesystem and the sidecar is on a faster one.
 
 ## What this page does not cover
 

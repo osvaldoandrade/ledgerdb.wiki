@@ -22,44 +22,44 @@ This page documents the seven collectors defined in `internal/app/index/metrics.
 
 ## Opt-in: `--metrics-addr`
 
-The flag is declared in `internal/cli/cmd_index.go:276`:
+The flag is declared in `internal/cli/cmd_index.go:293`:
 
 ```go
 cmd.Flags().StringVar(&metricsAddr, "metrics-addr", "",
     "Bind Prometheus /metrics on host:port (use 'auto' for 127.0.0.1:9090). Empty disables metrics.")
 ```
 
-The wiring in the same file (`cmd_index.go:190-208`) constructs the `*Metrics` instance only when the flag is non-empty, calls `metrics.RunServer` to bind the listener, defers a graceful shutdown, and prints the bound address to stderr unless `--quiet` was set. The default is empty, which means no listener, no HTTP server, no Prometheus collectors registered. Zero overhead when off.
+The wiring in the same file (`cmd_index.go:207-225`) constructs the `*Metrics` instance only when the flag is non-empty, calls `metrics.RunServer` to bind the listener, defers a graceful shutdown, and prints the bound address to stderr unless `--quiet` was set. The default is empty, which means no listener, no HTTP server, no Prometheus collectors registered. Zero overhead when off.
 
-The convenience value `auto` resolves to `127.0.0.1:9090` (`metrics.go:187-189`). That is enough for most workstation use; production deployments typically set an explicit `host:port` that aligns with their Prometheus scrape config.
+The convenience value `auto` resolves to `127.0.0.1:9090` (`metrics.go:193-195`). That is enough for most workstation use; production deployments typically set an explicit `host:port` that aligns with their Prometheus scrape config.
 
-The bind is loopback-only by default. `assertLoopback` at `metrics.go:209-221` accepts only `127.0.0.0/8`, `::1`, and the literal `localhost`. A bind to `0.0.0.0` or to a public interface returns `ErrPublicBindRefused`:
+The bind is loopback-only by default. `assertLoopback` at `metrics.go:215-227` accepts only `127.0.0.0/8`, `::1`, and the literal `localhost`. A bind to `0.0.0.0` or to a public interface returns `ErrPublicBindRefused`:
 
 ```go
 var ErrPublicBindRefused = errors.New("metrics endpoint refusing to bind on non-loopback host; pass --metrics-allow-public to override")
 ```
 
-(`metrics.go:177`)
+(`metrics.go:183`)
 
 That posture matches LedgerDB's overall workstation-class default — LedgerDB does not, by accident, expose its observability surface to the network. Production deployments that scrape from a separate host pass `--metrics-allow-public` explicitly, and the operator who did so is on record having made that decision.
 
-The HTTP server itself is plain `net/http` with a five-second `ReadHeaderTimeout` (`metrics.go:198-204`) and a `promhttp.HandlerFor` bound to the private registry on the single path `/metrics`. There is no authentication on `/metrics`. The expectation is that the bind address is reachable only from trusted scrapers (the loopback default makes that the trivial case).
+The HTTP server itself is plain `net/http` with a five-second `ReadHeaderTimeout` (`metrics.go:204-210`) and a `promhttp.HandlerFor` bound to the private registry on the single path `/metrics`. There is no authentication on `/metrics`. The expectation is that the bind address is reachable only from trusted scrapers (the loopback default makes that the trivial case).
 
 ## The private registry
 
-`NewMetrics` constructs a fresh `prometheus.Registry` and registers every collector against it (`newMetrics`, `metrics.go:51-105`). It never touches `prometheus.DefaultRegisterer`. This matters for three reasons.
+`NewMetrics` constructs a fresh `prometheus.Registry` and registers every collector against it (`newMetrics`, `metrics.go:57-111`). It never touches `prometheus.DefaultRegisterer`. This matters for three reasons.
 
 First, the binary is a CLI. The same process can in principle invoke `index watch` more than once in a test or a script; default-registry registration would either deduplicate (and silently merge state across runs) or panic on the second registration. The private registry sidesteps both failure modes.
 
 Second, the `/metrics` endpoint serves LedgerDB's series and almost nothing else. There is no `go_*` runtime metric and no `process_*` family. The one foreign name is `promhttp_metric_handler_errors_total{cause}`, which the HTTP handler registers in the same registry because the registry is passed to it as `HandlerOpts.Registry`. Seven LedgerDB names appear in the exposition, plus standard Prometheus exposition metadata; the two labelled counters appear only after their first increment. A scrape's payload is bounded and the names are stable.
 
-Third, the metrics layer can be embedded by a test harness or other code inside the module without contaminating the embedder's own Prometheus registry. The `Registry()` accessor at `metrics.go:109-111` is the explicit hook for that case. The package is internal, so programs outside the module cannot import it, and the Go SDK exposes no metrics.
+Third, the metrics layer can be embedded by a test harness or other code inside the module without contaminating the embedder's own Prometheus registry. The `Registry()` accessor at `metrics.go:115-117` is the explicit hook for that case. The package is internal, so programs outside the module cannot import it, and the Go SDK exposes no metrics.
 
 The cost of the choice is that some operators expect to see `go_goroutines` and `process_resident_memory_bytes` alongside the application series. They will not. The runtime metrics for a `ledgerdb index watch` are best collected by a node-level exporter alongside it.
 
 ## The metric catalog
 
-All seven collectors are constructed in `newMetrics` (`internal/app/index/metrics.go:51-105`). The wire-up to the sync service is one-way: the service calls `OnTxApplied`, `OnSyncError`, `OnSyncDuration`, and `OnSyncSuccess` (defined on the `Observer` interface at `internal/app/index/ports.go:89-100`), and `*Metrics` updates the corresponding collector. Two collectors work differently: `ledgerdb_replication_lag_seconds` is computed when Prometheus scrapes, from the time of the last `OnSyncSuccess`, and nothing drives `ledgerdb_cas_retries_observed_total` (see below).
+All seven collectors are constructed in `newMetrics` (`internal/app/index/metrics.go:57-111`). The wire-up to the sync service is one-way: the service calls `OnTxApplied`, `OnSyncError`, `OnSyncDuration`, and `OnSyncSuccess` (defined on the `Observer` interface at `internal/app/index/ports.go:89-100`), and `*Metrics` updates the corresponding collector. Two collectors work differently: `ledgerdb_replication_lag_seconds` is computed when Prometheus scrapes, from the time of the last `OnSyncSuccess`, and nothing drives `ledgerdb_cas_retries_observed_total` (see below).
 
 ### `ledgerdb_tx_applied_total`
 
@@ -70,7 +70,7 @@ ledgerdb_tx_applied_total{collection="orders"} 184217
 ledgerdb_tx_applied_total{collection="users"}  3902
 ```
 
-Defined at `metrics.go:56-62`. Labelled by `collection`. Empty collection names are normalized to the literal string `unknown` in `OnTxApplied` (`metrics.go:113-120`) so the series stays queryable even if a tx slips through with no collection.
+Defined at `metrics.go:62-68`. Labelled by `collection`. Empty collection names are normalized to the literal string `unknown` in `OnTxApplied` (`metrics.go:119-126`) so the series stays queryable even if a tx slips through with no collection.
 
 The increment happens when `commitUnit` (`internal/app/index/service.go:172-190`) publishes the events of a SQLite transaction, and only after that transaction committed: a batch that rolls back, on a sidecar I/O error for example, is never counted. What one increment stands for depends on the sync mode. In history mode the watcher applies every transaction of every new commit. In state mode, the default, it applies the latest transaction of each document whose `state/` entry changed since the previous sync, so a document written five times between two syncs counts once. The counter is a "how busy is the watcher" signal, not a count of the writes made upstream.
 
@@ -85,7 +85,7 @@ ledgerdb_sync_errors_total{collection="_",reason="commit_not_found"} 12
 ledgerdb_sync_errors_total{collection="_",reason="fetch_unavailable"} 1
 ```
 
-Defined at `metrics.go:63-69`. Labelled by `collection` and `reason`. The `reason` is produced by `classifyErr` in `internal/app/index/service.go:104-127`, which buckets known sentinel errors into seven low-cardinality strings — `commit_not_found` (`ErrCommitNotFound`), `fetch_unavailable` (`ErrFetchUnavailable`), `missing_document` (`ErrMissingDocument`), `patch_unsupported` (`ErrPatchUnsupported`), `state_unavailable` (`ErrStateUnavailable`), `merge_unsupported` (`ErrMergeCommitUnsupported`) and `canceled` (`context.Canceled`, `context.DeadlineExceeded`) — with everything else bucketed as `other`. A sync pass fails as a whole, so the service always passes an empty collection, which `OnSyncError` normalizes to `_`; an empty reason would become `unknown` (`metrics.go:125-133`). The series appears in the exposition after the first error.
+Defined at `metrics.go:69-75`. Labelled by `collection` and `reason`. The `reason` is produced by `classifyErr` in `internal/app/index/service.go:104-127`, which buckets known sentinel errors into seven low-cardinality strings — `commit_not_found` (`ErrCommitNotFound`), `fetch_unavailable` (`ErrFetchUnavailable`), `missing_document` (`ErrMissingDocument`), `patch_unsupported` (`ErrPatchUnsupported`), `state_unavailable` (`ErrStateUnavailable`), `merge_unsupported` (`ErrMergeCommitUnsupported`) and `canceled` (`context.Canceled`, `context.DeadlineExceeded`) — with everything else bucketed as `other`. A sync pass fails as a whole, so the service always passes an empty collection, which `OnSyncError` normalizes to `_`; an empty reason would become `unknown` (`metrics.go:131-139`). The series appears in the exposition after the first error.
 
 The deliberate cardinality cap is the point. A naive implementation that used the raw `err.Error()` as the label would explode the time-series count under any failure mode that varies a path or an offset in the error message. The bucketing is what makes rules on this counter, such as the `LedgerDBSyncErrors` alert in [Alerts](Ops-Alerts), safe to deploy on a shared Prometheus.
 
@@ -99,9 +99,9 @@ The increment is called from `SyncService.Sync` (`service.go:52-64`) once per fa
 ledgerdb_replication_lag_seconds 0.05
 ```
 
-Defined at `metrics.go:91-94`. Unlabelled. It is *not* the wall-clock difference between the upstream's latest commit timestamp and the local apply time. It is the wall-clock difference between *now* and the moment the index last caught up with the head it observed: the end of the last successful sync, or the start of the process before the first one.
+Defined at `metrics.go:97-100`. Unlabelled. It is *not* the wall-clock difference between the upstream's latest commit timestamp and the local apply time. It is the wall-clock difference between *now* and the moment the index last caught up with the head it observed: the end of the last successful sync, or the start of the process before the first one.
 
-The gauge is a `GaugeFunc`: `lagSeconds` (`metrics.go:152-161`) computes it at scrape time from the moment `OnSyncSuccess` (`metrics.go:143-150`) last recorded:
+The gauge is a `GaugeFunc`: `lagSeconds` (`metrics.go:158-167`) computes it at scrape time from the moment `OnSyncSuccess` (`metrics.go:149-156`) last recorded:
 
 ```go
 func (m *Metrics) OnSyncSuccess(result SyncResult) {
@@ -126,7 +126,7 @@ That makes a plain threshold a sound alert: the `LedgerDBIndexStale` rule in [Al
 ledgerdb_index_last_success_timestamp_seconds 1.7981126674363e+09
 ```
 
-Defined at `metrics.go:70-73` and set by `OnSyncSuccess`. Unlabelled. `time() - ledgerdb_index_last_success_timestamp_seconds` is the age of the last success. Unlike the lag, the timestamp reads zero after a restart until the first sync succeeds, which tells a watcher that has not caught up yet from one that has.
+Defined at `metrics.go:76-79` and set by `OnSyncSuccess`. Unlabelled. `time() - ledgerdb_index_last_success_timestamp_seconds` is the age of the last success. Unlike the lag, the timestamp reads zero after a restart until the first sync succeeds, which tells a watcher that has not caught up yet from one that has.
 
 ### `ledgerdb_index_sync_duration_seconds`
 
@@ -142,11 +142,11 @@ ledgerdb_index_sync_duration_seconds_sum 1842.7
 ledgerdb_index_sync_duration_seconds_count 12834
 ```
 
-Defined at `metrics.go:78-82` with `prometheus.DefBuckets` (the default `.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10` seconds). Unlabelled. Observed once per sync iteration, failed or successful, in `SyncService.Sync` (`service.go:52-64`), covering the full path of fetch (if enabled) + commit listing + tx decode + sidecar apply + state write + the count of unique violations.
+Defined at `metrics.go:84-88` with `syncDurationBuckets` (`metrics.go:48`): Prometheus' default buckets, `.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10` seconds, followed by `30, 60, 120, 300, 600`. Unlabelled. Observed once per sync iteration, failed or successful, in `SyncService.Sync` (`service.go:52-64`), covering the full path of fetch (if enabled) + commit listing + tx decode + sidecar apply + state write + the count of unique violations.
 
 The histogram is the right shape because the SLO question is always a percentile question. "Most sync iterations complete in under 50ms but the 99th percentile is at 800ms" is operationally different from "the average sync iteration is 75ms," and only the histogram lets you separate the two. `histogram_quantile(0.99, rate(ledgerdb_index_sync_duration_seconds_bucket[5m]))` gives you the p99; the same expression with `0.5` gives you the median.
 
-Default buckets cover the typical regime well. A sync iteration that goes past one second is already worth investigating (either the upstream has produced an unusual number of commits or the sidecar is slow); the tail buckets out to 10 seconds catch the unusual cases without bloating the series count. Above 10 seconds the histogram only knows the `+Inf` bucket, and `histogram_quantile` never returns more than the largest finite bound, so a percentile threshold above 10 seconds can never fire.
+The default buckets cover the typical regime well. A sync iteration that goes past one second is already worth investigating (either the upstream has produced an unusual number of commits or the sidecar is slow). The five longer buckets exist because an initial sync or a catch-up after downtime takes minutes. `histogram_quantile` never returns more than the largest finite bound: before v0.3.2 the histogram used only the default buckets, so every sync over 10 seconds fell into `+Inf` and a percentile threshold above 10 seconds could never fire. Percentiles up to 600 seconds are now measurable; a pass slower than that still only reaches `+Inf`.
 
 ### `ledgerdb_index_unique_violations`
 
@@ -156,19 +156,19 @@ Default buckets cover the typical regime well. A sync iteration that goes past o
 ledgerdb_index_unique_violations 0
 ```
 
-Defined at `metrics.go:74-77` and set by `OnSyncSuccess` from the count that every sync reads back from `ledger_index_violations` (`service.go:84-88`). Unlabelled. Uniqueness is not enforced at write time: a `unique` index spec never blocks a sync, and the sidecar records duplicate keys in that table instead, one row per key with the collection, the index, the key and the colliding documents. A value above zero means documents share a key that their collection declared unique.
+Defined at `metrics.go:80-83` and set by `OnSyncSuccess` from the count that every sync reads back from `ledger_index_violations` (`service.go:84-88`). Unlabelled. Uniqueness is not enforced at write time: a `unique` index spec never blocks a sync, and the sidecar records duplicate keys in that table instead, one row per key with the collection, the index, the key and the colliding documents. A value above zero means documents share a key that their collection declared unique.
 
 ### `ledgerdb_cas_retries_observed_total`
 
 ```
-# HELP ledgerdb_cas_retries_observed_total Best-effort count of CAS retries observed by ledgerdb index watch.
+# HELP ledgerdb_cas_retries_observed_total Deprecated: always 0, and removed in v0.5.0. index watch writes nothing, so it has no CAS retries to observe; a writer whose attempts run out exits 4 with retryable true.
 # TYPE ledgerdb_cas_retries_observed_total counter
 ledgerdb_cas_retries_observed_total 0
 ```
 
-Defined at `metrics.go:83-86`. Unlabelled. The counter is registered, but no code path increments it, so it always reads 0. The watcher writes no transactions (its fetch only updates `refs/remotes/origin/main` and fast-forwards `main`), and the processes that do (the `doc` write commands, `sync`, the Go SDK, `serve` and the other writing commands) retry compare-and-swap on `refs/heads/main` inside their own process, up to five attempts with jittered backoff, without reporting to any metrics endpoint. `casRetryHook` in `internal/infra/gitrepo/tx_store.go` is a test-only hook and is nil in production.
+Defined at `metrics.go:89-92`. Unlabelled. The counter is deprecated: no code path increments it, so it always reads 0, and v0.5.0 removes it, the first release the [deprecation policy](Stability-Deprecation) allows (deprecated in 0.3, kept through 0.4). The watcher writes no transactions (its fetch only updates `refs/remotes/origin/main` and fast-forwards `main`), and the processes that do (the `doc` write commands, `sync`, the Go SDK, `serve` and the other writing commands) retry compare-and-swap on `refs/heads/main` inside their own process, up to five attempts with jittered backoff, without reporting to any metrics endpoint. `casRetryHook` in `internal/infra/gitrepo/tx_store.go` is a test-only hook and is nil in production.
 
-A writer sees contention directly instead: when its attempts run out, the command exits with code 4 (`conflict`, with `"retryable": true` in its JSON error). The cookbook in [Alerts](Ops-Alerts) has no rule on this counter. The reference dashboard still has a "CAS retries per second" panel, which queries `ledgerdb_cas_retries_total`, a name no LedgerDB process exports, so the panel stays empty. Operators who want a cluster-wide CAS retry rate need a writer-side metrics endpoint, which v0.3.1 does not have.
+A writer sees contention directly instead: when its attempts run out, the command exits with code 4 (`conflict`, with `"retryable": true` in its JSON error). The cookbook in [Alerts](Ops-Alerts) has no rule on this counter, and the reference dashboard has no panel for it. Operators who want a cluster-wide CAS retry rate need a writer-side metrics endpoint, which v0.3.2 does not have.
 
 ## Scraping configuration
 
@@ -187,7 +187,7 @@ For a fleet of replicas, the conventional pattern is one target per host, each r
 
 A 15-second scrape interval is the right starting value. The metrics surface is small enough that scraping every 5 seconds is also fine; the `for:` clauses on the alerts in [Alerts](Ops-Alerts), two to thirty minutes, are long enough to absorb the resulting jitter.
 
-The Grafana dashboard ships at `dashboards/grafana/ledgerdb-watch.json`. Its six panels show transactions applied per second, replication lag, CAS retries per second, sync errors per second, the loose-object count, and the standard `up{job="ledgerdb-watch"}` liveness probe. Each panel includes a description that names the source metric so dashboard-to-source-code navigation is one click. Two panels query names that no LedgerDB process exports, `ledgerdb_cas_retries_total` and `ledgerdb_loose_objects_count`, and stay empty; loose objects and packs come from `ledgerdb doctor --json`. The panel descriptions also predate v0.3.0: the replication-lag one calls the gauge the time between upstream commit and local apply, and several name alerts the cookbook no longer has. No panel shows sync duration, the last success or unique violations.
+The Grafana dashboard ships at `dashboards/grafana/ledgerdb-watch.json`. Its six panels show transactions applied per second, replication lag, index sync duration (p50 and p95 of `ledgerdb_index_sync_duration_seconds`), sync errors per second, unique-index violations, and the standard `up{job="ledgerdb-watch"}` liveness probe. Each panel's description names the source metric, and four name the rule of [Alerts](Ops-Alerts) that watches the same series: `LedgerDBIndexStale` (lag above 300 s), `LedgerDBSyncSlow` (the p95), `LedgerDBUniqueViolations` and `LedgerDBWatchDown`. No panel shows the last success or the deprecated `ledgerdb_cas_retries_observed_total`. Loose objects and packs are not exported as metrics; `ledgerdb doctor --json` reports them.
 
 ## Per-collection cardinality
 
@@ -203,7 +203,7 @@ The cookbook in [Alerts](Ops-Alerts) defines five alert rules keyed to the metri
 
 - `LedgerDBIndexStale` — `ledgerdb_replication_lag_seconds > 300` for 5 minutes.
 - `LedgerDBSyncErrors` — `sum by (reason) (rate(ledgerdb_sync_errors_total[10m])) > 0.05` for 10 minutes. Because of the backoff described above, it fires on intermittent failures between successes; a watcher that keeps failing slows to about 0.017 errors per second and is caught by `LedgerDBIndexStale`.
-- `LedgerDBSyncSlow` — the p95 of `ledgerdb_index_sync_duration_seconds` over 15 minutes reaching 10 seconds, the largest finite bucket, for 15 minutes.
+- `LedgerDBSyncSlow` — the p95 of `ledgerdb_index_sync_duration_seconds` over 15 minutes above 30 seconds, for 15 minutes. It needs the buckets above 10 seconds that v0.3.2 added; [Alerts](Ops-Alerts) gives the variant for older watchers.
 - `LedgerDBUniqueViolations` — `ledgerdb_index_unique_violations > 0` for 30 minutes.
 - `LedgerDBWatchDown` — `up{job="ledgerdb-watch"} == 0` for 2 minutes.
 

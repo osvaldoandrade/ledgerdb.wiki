@@ -10,7 +10,7 @@ Operational guidance on when to schedule verification, how to surface its output
 
 ## The verification surface
 
-The CLI command (`internal/cli/cmd_integrity.go:27-107`) is:
+The CLI command (`internal/cli/cmd_integrity.go:28-109`) is:
 
 ```
 ledgerdb integrity verify [--deep] [--incremental | --since <commit>] [--workers N] [--fail-on-issues]
@@ -66,7 +66,7 @@ The verifier does not re-verify git objects against their object IDs, and packed
 
 ## Commit signing
 
-Commit signing is opt-in via the `--sign` flag (or `LEDGERDB_GIT_SIGN=true`) and an optional `--sign-key` (or `LEDGERDB_GIT_SIGN_KEY`); a non-empty key turns signing on by itself. The CLI reads them in `internal/cli/root.go` (environment defaults at lines 36-37, flags at 74-75), and `newGitStore` (`internal/cli/gitstore.go`) passes them to the store as `StoreOptions{SignCommits, SignKey}`. When signing is enabled, `Store.writeTxCommit` (`internal/infra/gitrepo/tx_store.go:521-545`) shells out to the system `git commit-tree -S` (`commitTree` at `tx_store.go:583-633`) instead of calling `writeUnsignedCommit`, because go-git does not expose the GPG/SSH signing path internally. The write's objects are published first, since `git commit-tree` reads the tree from disk. `ledgerdb sync` creates new commits when it replays local work onto the remote, and signs them the same way only when signing is enabled for the sync itself; a sync run without `--sign` (or `LEDGERDB_GIT_SIGN`) leaves the replayed commits unsigned. Auto-sync runs with the flags of the write it follows.
+Commit signing is opt-in via the `--sign` flag (or `LEDGERDB_GIT_SIGN=true`) and an optional `--sign-key` (or `LEDGERDB_GIT_SIGN_KEY`); a non-empty key turns signing on by itself. The CLI reads them in `internal/cli/root.go` (environment defaults at lines 36-37, flags at 74-75), and `newGitStore` (`internal/cli/gitstore.go`) passes them to the store as `StoreOptions{SignCommits, SignKey}`. When signing is enabled, `Store.writeTxCommit` (`internal/infra/gitrepo/tx_store.go:521-545`) shells out to the system `git commit-tree -S` (`commitTree` at `tx_store.go:583-633`) instead of calling `writeUnsignedCommit`, because go-git does not expose the GPG/SSH signing path internally. The write's objects are published first, since `git commit-tree` reads the tree from disk. `ledgerdb sync` creates new commits when it replays local work onto the remote. A replayed commit whose original was signed is signed again the same way, with `--sign-key` when given and otherwise git's default signing key, even when the sync runs without `--sign` (`commitReplayed` in `internal/infra/gitrepo/sync.go`). Replayed commits whose originals were unsigned, and the commits `--on-conflict ours` writes, are signed only when signing is enabled for the sync itself (`--sign` or `LEDGERDB_GIT_SIGN`). If signing fails, the sync fails before it moves `main` or pushes. Auto-sync runs with the flags of the write it follows.
 
 The signed commit carries a detached signature in the commit object, validated by `git verify-commit` or any compatible tool. The verifier does not currently check signatures itself — `ledgerdb integrity verify` does not run `git verify-commit` — but the signature is preserved in the object database and propagates via `git push`/`fetch`. Verifying signatures is a separate operator workflow, typically a wrapper script that runs `git log --pretty=format:'%H %G?'` and filters for non-good results.
 

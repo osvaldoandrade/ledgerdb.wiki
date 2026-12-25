@@ -57,7 +57,7 @@ func jitteredBackoff(attempt int) time.Duration {
 
 The delay is `rand[0, base << attempt)` — i.e. uniformly distributed between zero and the exponentially growing cap. The all-zero-delay possibility is intentional; it lets a writer that lost the first race get back in immediately if the load is light, while staying out of phase with other retriers when contention is high. The cap doubles with each retry: 25 ms, 50 ms, 100 ms, 200 ms. The fifth attempt is the last one and is not followed by a sleep. This is small enough that an interactive CLI feels responsive on a successful retry, large enough that genuine contention does not produce a tight retry spin.
 
-The 5-attempt budget is a balance. More retries would tolerate higher contention at the cost of higher worst-case latency. Fewer would surface conflicts faster but force the application to handle the retry path more often. The number is tunable in code (`casMaxRetries` and `casBackoffBase` at `tx_store.go:31-32`), not via configuration; the benchmarks in `internal/infra/gitrepo/tx_store_bench_test.go` and the concurrency tests in `tx_store_concurrency_test.go` exercise it.
+The 5-attempt budget is a balance. More retries would tolerate higher contention at the cost of higher worst-case latency. Fewer would surface conflicts faster but force the application to handle the retry path more often. The number is tunable in code (`casMaxRetries` and `casBackoffBase` at `tx_store.go:31-32`), not via configuration; the benchmarks in `internal/infra/gitrepo/tx_store_bench_test.go` and the concurrency tests in `tx_store_concurrency_test.go` exercise it, and `TestCASWaitIsBounded` in the benchmark file fails when the five attempts or the 375 ms bound change.
 
 ## Divergence is explicit
 
@@ -85,7 +85,7 @@ The `--sync` flag (controlled by `LEDGERDB_AUTO_SYNC`, default true) wraps every
 
 The sync after the write (`Store.Sync` in `internal/infra/gitrepo/sync.go`) first tries a plain fast-forward push. When origin moved in between, it fetches again and replays the local commits on top of origin's main; each replayed commit keeps its transaction bytes, so hashes and per-document chains stay valid. This is safe to do automatically because replay only applies a local change to a document the remote did not touch since the histories diverged. A document changed on both sides is a conflict and is never merged: the command exits 4, local `main` keeps the write, the local tip is also saved under `refs/ledgerdb/conflicts/<timestamp>`, and `ledgerdb sync --on-conflict theirs|ours` resolves it. [Replication](Concepts-Replication) describes sync and both policies in full.
 
-`ledgerdb push` does no integration: a push rejected because the remote is ahead returns `domain.ErrSyncConflict` (`Store.Push` at `internal/infra/gitrepo/push.go:44-50`), the wire-side equivalent of `ErrHeadChanged`, and the expected response is `ledgerdb sync`.
+`ledgerdb push` does no integration: a push rejected because the remote is ahead returns `domain.ErrSyncConflict` (`Store.Push` at `internal/infra/gitrepo/push.go:46-52`), the wire-side equivalent of `ErrHeadChanged`, and the expected response is `ledgerdb sync`.
 
 ## The full conflict matrix
 

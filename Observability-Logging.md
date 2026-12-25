@@ -1,6 +1,6 @@
 # Observability: Structured Logging
 
-Structured logging is the narrative pillar in LedgerDB and the only one that is always on. Every CLI invocation — `init`, `put`, `query`, `index watch`, `maintenance gc`, all of them — runs through the same logger construction path, so any record it writes goes to stderr in either text or JSON. In v0.3.1 the only command that writes records is `serve`; the others report through their result on stdout and their error on stderr, and `index watch` reports each failed sync pass on stderr in its own format (both described below). The logger is not a library detail tucked inside a service; it is wired in `PersistentPreRunE` on the root cobra command so the level and format settings apply uniformly to every subcommand without each subcommand having to know about logging.
+Structured logging is the narrative pillar in LedgerDB and the only one that is always on. Every CLI invocation — `init`, `put`, `query`, `index watch`, `maintenance gc`, all of them — runs through the same logger construction path, so any record it writes goes to stderr in either text or JSON. In v0.3.2 the only command that writes records is `serve`; the others report through their result on stdout and their error on stderr, and `index watch` reports each failed sync pass on stderr in its own format (both described below). The logger is not a library detail tucked inside a service; it is wired in `PersistentPreRunE` on the root cobra command so the level and format settings apply uniformly to every subcommand without each subcommand having to know about logging.
 
 This page documents the logger configuration in `internal/platform/logger.go`, the `--log-level` and `--log-format` flags wired in `internal/cli/root.go`, the corresponding `LEDGERDB_LOG_*` environment overrides, the JSON-versus-text tradeoff, the fields of the records `serve` writes, and the error output of `index watch` and the one-shot commands.
 
@@ -83,17 +83,17 @@ LogFormat: envDefault("LEDGERDB_LOG_FORMAT", "text"),
 
 The precedence is the conventional one: an explicit `--log-level` flag wins over `LEDGERDB_LOG_LEVEL` wins over the built-in default of `info`. Same for format. An application that starts `ledgerdb serve --stdio` can set `LEDGERDB_LOG_FORMAT=json` once in the child's environment and never need to remember the flag at the call site. The REPL is the exception to inheritance: each line it runs starts from the environment and the defaults again, so `ledgerdb --log-level debug repl` does not change the level of the commands typed into it (see [SDK REPL And Query Explain](SDK-REPL-And-Query-Explain)).
 
-`ParseLogLevel` at `internal/platform/logger.go:44-58` accepts `debug`, `info`, `warn`/`warning`, and `error`, case-insensitive, with leading and trailing whitespace trimmed. The empty string maps to `info` rather than rejecting; that keeps `LEDGERDB_LOG_LEVEL=""` behaving the same as unset. Any other value returns an error and the CLI exits with the message (exit code 1) before doing real work.
+`ParseLogLevel` at `internal/platform/logger.go:44-58` accepts `debug`, `info`, `warn`/`warning`, and `error`, case-insensitive, with leading and trailing whitespace trimmed. The empty string maps to `info` rather than rejecting; that keeps `LEDGERDB_LOG_LEVEL=""` behaving the same as unset. Any other value returns an error and the CLI exits with the message before doing real work: exit code 2 (`validation`) since v0.3.2, as for any flag value that does not parse, and 1 (`internal`) before.
 
-`ParseLogFormat` at `internal/platform/logger.go:60-70` accepts only `text` and `json`. The empty string maps to `text`. Same case-insensitive, trim-whitespace policy.
+`ParseLogFormat` at `internal/platform/logger.go:60-70` accepts only `text` and `json`. The empty string maps to `text`. Same case-insensitive, trim-whitespace policy, and the same exit code for any other value.
 
 ## The level model
 
 Four levels, with discipline about what each means in a CLI process.
 
-`debug` is for development and post-incident investigation. In v0.3.1 one record uses it: `serve` notes when it could not count the objects pending maintenance and skipped its idle maintenance check. The discipline is to use it for a bounded window, not as the steady-state setting.
+`debug` is for development and post-incident investigation. In v0.3.2 one record uses it: `serve` notes when it could not count the objects pending maintenance and skipped its idle maintenance check. The discipline is to use it for a bounded window, not as the steady-state setting.
 
-`info` is the operational baseline. The default. One-shot commands write no records at this level or any other; their summary is the result on stdout. `serve` writes one info record per completed idle maintenance run. `index watch` writes no records either: its per-pass summaries go to stdout, and `--only-changes` (`internal/cli/cmd_index.go:271`) keeps passes that applied nothing out of them.
+`info` is the operational baseline. The default. One-shot commands write no records at this level or any other; their summary is the result on stdout. `serve` writes one info record per completed idle maintenance run. `index watch` writes no records either: its per-pass summaries go to stdout, and `--only-changes` (`internal/cli/cmd_index.go:288`) keeps passes that applied nothing out of them.
 
 `warn` is for recoverable problems. `serve` writes one when the write-through sync of its `--index-db` sidecar fails after a write, and one when idle maintenance fails and will be retried after a backoff. The defining property is that the next request, or the next idle period, has a reasonable chance of succeeding without operator intervention. The comparable events of other commands are not records: a sync pass that fails in `index watch` is the stderr line described below, and a write that exhausts its compare-and-swap retries is an exit code 4 error.
 
@@ -120,7 +120,7 @@ type AuditRecord struct {
 }
 ```
 
-These are the names to reuse when a record is about a specific transaction (`tx_id`), a collection (`collection`) or a document (`doc_id`). No record in v0.3.1 is about one of them: per-transaction events are in the audit log, not in slog.
+These are the names to reuse when a record is about a specific transaction (`tx_id`), a collection (`collection`) or a document (`doc_id`). No record in v0.3.2 is about one of them: per-transaction events are in the audit log, not in slog.
 
 What you will *not* find in fields: full document payloads, JSON Patch bodies, or any free-form blob from the transaction snapshot. Payloads can carry customer data and are unbounded in size; logs are searchable forever. The audit log records the `tx_id` and `op` so the reader can reconstruct what happened by looking up the tx blob in the Git store, not by reading it from the log file.
 

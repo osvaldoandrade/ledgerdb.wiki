@@ -1,6 +1,6 @@
 # Operations: Point-in-Time Recovery
 
-> **Status:** Design proposal. Nothing on this page is implemented as of v0.3.1, and `ledgerdb --help` lists no `pitr` command; see the open questions at the end and Epic [#7](https://github.com/osvaldoandrade/ledgerdb/issues/7) for the implementation tracker.
+> **Status:** Design proposal. Nothing on this page is implemented as of v0.3.2, and `ledgerdb --help` lists no `pitr` command; see the open questions at the end and Epic [#7](https://github.com/osvaldoandrade/ledgerdb/issues/7) for the implementation tracker.
 
 LedgerDB today has no native point-in-time recovery. The supported restore path is a backup: `ledgerdb backup` writes a sealed archive (a git bundle of every ref plus `db.yaml`, `collections/` and `migrations/`, with the SHA-256 of every file), `ledgerdb backup verify` proves that it restores, and `ledgerdb restore` restores it into a new directory and runs `integrity verify --deep` on the result. That gives you the state at the moment the backup was taken, nothing else. There is no way to say "roll the live repo to the state it was in immediately after transaction `tx_id=…` was applied" or "give me the state as of `2026-05-12T14:30:00Z`."
 
@@ -127,7 +127,7 @@ These are open and should be resolved when the implementation epic is opened.
    ```
    Open: should `--to` default to "recovery branch" or "in-place rewind"? Strong recommendation: branch by default; in-place must require an explicit `--destructive` flag.
 4. **State-tree updates during replay.** The state entry (written by `writeTxBlobs` in `internal/infra/gitrepo/tx_store.go`) is updated alongside each transaction. Since v0.3.0 a put or a delete stores the stream transaction's own bytes as its state entry; a patch stores a `merge` snapshot built from the transaction (same `tx_id` and timestamp, no `parent_hash`). Replay must reproduce these state updates faithfully — confirm that re-running the same TxV3 against the recovery branch produces the same state blob hashes.
-5. **Signed commits.** When `SignCommits` is enabled (the write path then signs with `git commit-tree -S`), replayed commits will have new signatures (different committer time / signer key). `ledgerdb sync` already works this way: it re-signs the commits it replays (`writeSignedCommit`), so their signatures change and their transaction blobs do not. Is this acceptable for audit purposes, or does the recovery branch need to carry the *original* signed commits via `git cherry-pick`?
+5. **Signed commits.** When `SignCommits` is enabled (the write path then signs with `git commit-tree -S`), replayed commits will have new signatures (different committer time / signer key). `ledgerdb sync` already works this way: it signs a replayed commit again when the original was signed or the sync runs with `--sign` (`writeSignedCommit`), so their signatures change and their transaction blobs do not. Is this acceptable for audit purposes, or does the recovery branch need to carry the *original* signed commits via `git cherry-pick`?
 6. **Replication of recovery branches.** Should `pitr/*` tags and `recovery-*` branches propagate to mirrors automatically, or be namespaced so operators opt in?
 
 ## Out of scope

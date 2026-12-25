@@ -6,7 +6,7 @@ The reference for repository settings is `internal/domain/config.go` and `intern
 
 ## What this page covers
 
-- Every operationally-visible performance knob in v0.3.1.
+- Every operationally-visible performance knob in v0.3.2.
 - The mechanical effect, the cost, and the recommended starting value for each.
 - A short tuning order for fresh deployments.
 
@@ -46,7 +46,7 @@ Cost: amend mode saves storage growth (bounded by the current document set), `gi
 
 Recommended starting value: `append`. Flip to `amend` only for repositories that hold cache-like or scratchpad data, where retention is explicitly undesirable. Compliance-bound workloads must stay in append.
 
-A second effect: in amend mode, the sidecar sync always resets and rebuilds the index when the commit it last indexed no longer exists (`ErrCommitNotFound`; see `internal/app/index/service.go:220` and `:308`, and the CLI wiring at `internal/cli/cmd_index.go:68-70`). In append mode a vanished checkpoint means the history was rewritten, so the sync fails with `commit_not_found` (exit code 4) unless the operator passes `--auto-rebuild`.
+A second effect: in amend mode, the sidecar sync always resets and rebuilds the index when the commit it last indexed no longer exists (`ErrCommitNotFound`; see `internal/app/index/service.go:220` and `:308`, and the CLI wiring at `internal/cli/cmd_index.go:69-71`). In append mode a vanished checkpoint means the history was rewritten, so the sync fails with `commit_not_found` (exit code 4) unless the operator passes `--auto-rebuild`.
 
 ## Write-path behavior
 
@@ -112,7 +112,7 @@ Mechanically: every write ends with a compare-and-swap on `refs/heads/main`. Onl
 
 Cost: a write sleeps before each retry and not after the last attempt, so the worst-case cumulative wait at the default settings is just under 25 + 50 + 100 + 200 = 375 ms; the average is roughly half of that. Raising the retry count to 10 with the same base adds five sleeps of up to 400 ms, 800 ms, 1.6 s, 3.2 s and 6.4 s, for a worst-case wait of about 12.8 seconds.
 
-Recommended starting value: leave the defaults until writes keep failing with exit code 4 and `retryable: true`. (`index watch` exports a `ledgerdb_cas_retries_observed_total` counter, see [Observability Metrics](Observability-Metrics), but writers do not report to the watcher and nothing increments it in v0.3.1, so it stays at zero.) At that point, three mitigations beat raising the retry count:
+Recommended starting value: leave the defaults until writes keep failing with exit code 4 and `retryable: true`. (`index watch` exports a `ledgerdb_cas_retries_observed_total` counter, see [Observability Metrics](Observability-Metrics), but writers do not report to the watcher: it is deprecated, always 0, and removed in v0.5.0.) At that point, three mitigations beat raising the retry count:
 
 - **Keep large collections sharded** (see `--layout` above). The compare-and-swap is on the whole ref, whatever paths a write touches, but every attempt rebuilds its trees on top of the new `main`; small trees keep each attempt short, and with it the window in which another process can win.
 - **Send writes through one writer process** (a Go SDK client or `serve --stdio`): its writes are serialized on the repository handle and never retry the compare-and-swap. Each write is still its own commit; LedgerDB has no multi-document commit.
@@ -122,7 +122,7 @@ A retry count of `10` with base delay `25 ms` caps total wait at about 12.8 s an
 
 ## `index watch` behavior
 
-The flags on `ledgerdb index watch` are declared in `internal/cli/cmd_index.go`: the ones it shares with `index sync` (`--db`, `--fetch`, `--batch-commits`, `--batch-docs`, `--fast`, `--mode`, `--auto-rebuild`) at lines 45-53, the watch-only ones at lines 270-279.
+The flags on `ledgerdb index watch` are declared in `internal/cli/cmd_index.go`: the ones it shares with `index sync` (`--db`, `--fetch`, `--batch-commits`, `--batch-docs`, `--fast`, `--mode`, `--auto-rebuild`) at lines 46-54, the watch-only ones at lines 287-296.
 
 ### `--interval` (default `5s`)
 
@@ -154,13 +154,13 @@ Recommended starting values, in history mode:
 
 ### `--batch-docs` (default `2000`)
 
-Documents per SQLite transaction during a state-mode sync (`internal/cli/cmd_index.go:49`; the default is `DefaultStateBatchSize` in `internal/app/index/types.go:42`). Mechanically: the state diff is applied in batches that close at `--batch-docs` documents or at 32 MiB of transaction bytes, whichever comes first, one SQLite transaction each, so neither memory nor the size of a transaction grows with the size of the state. The recorded sync position moves only with the last batch; after a crash between batches, the next sync re-diffs from the previous position and re-applies the (idempotent) upserts.
+Documents per SQLite transaction during a state-mode sync (`internal/cli/cmd_index.go:50`; the default is `DefaultStateBatchSize` in `internal/app/index/types.go:42`). Mechanically: the state diff is applied in batches that close at `--batch-docs` documents or at 32 MiB of transaction bytes, whichever comes first, one SQLite transaction each, so neither memory nor the size of a transaction grows with the size of the state. The recorded sync position moves only with the last batch; after a crash between batches, the next sync re-diffs from the previous position and re-applies the (idempotent) upserts.
 
 Recommended starting value: the default, which keeps each transaction short for typical documents while the byte cap bounds memory when documents are large.
 
 ### `--fast` (default `false`)
 
-Relax SQLite durability. Mechanically: opens the sidecar with `sqliteindex.OpenOptions{Fast: true}` (`internal/cli/cmd_index.go:78`), which sets `synchronous=NORMAL`, `temp_store=MEMORY` and a page cache of about 20 MB instead of `synchronous=FULL` (`internal/infra/sqliteindex/store.go:116-120`). Both settings keep SQLite in WAL mode, so the sidecar never corrupts and a process crash loses nothing committed. A power loss or OS crash can roll back the last committed transactions, together with the recorded sync position, and the next sync re-applies them.
+Relax SQLite durability. Mechanically: opens the sidecar with `sqliteindex.OpenOptions{Fast: true}` (`internal/cli/cmd_index.go:79`), which sets `synchronous=NORMAL`, `temp_store=MEMORY` and a page cache of about 20 MB instead of `synchronous=FULL` (`internal/infra/sqliteindex/store.go:116-120`). Both settings keep SQLite in WAL mode, so the sidecar never corrupts and a process crash loses nothing committed. A power loss or OS crash can roll back the last committed transactions, together with the recorded sync position, and the next sync re-applies them.
 
 Recommended starting value: `true` wherever losing the last syncs on a power loss is acceptable, which is most sidecars, since the next sync re-applies them; `serve --index-db` and the Go SDK's `DefaultConfig` use it. Keep `false` where readers must never see the sidecar step back after a power loss.
 
@@ -235,7 +235,7 @@ For an operator tuning a fresh deployment:
 - `internal/domain/config.go` — layout and history-mode constants.
 - `internal/domain/manifest.go` — the per-repo manifest (`db.yaml`) that persists the layout and history mode.
 - `internal/cli/root.go` — persistent flag and env-var wiring.
-- `internal/cli/cmd_index.go` — `index sync` and `index watch` flag wiring (lines 45-53 and 270-279).
+- `internal/cli/cmd_index.go` — `index sync` and `index watch` flag wiring (lines 46-54 and 287-296).
 - `internal/infra/gitrepo/tx_store.go` — CAS retry constants (lines 31-32).
 - `internal/infra/sqliteindex/store.go` — the SQLite settings behind `--fast`.
 - [Ops: Maintenance Runbook](Ops-Maintenance-Runbook) — the maintenance schedule and the doctor thresholds.

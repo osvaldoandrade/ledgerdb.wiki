@@ -98,7 +98,7 @@ Indexes are materialised lazily — `EnsureIndexes` runs once per collection per
 
 ## State mode vs history mode
 
-There are two ways the indexer can build the projection. The mode is controlled by `--mode` on the CLI (`internal/cli/cmd_index.go:51`) and defaults to `state` since the state tree was introduced. When `main`'s tree has no `state/` subtree at all (`ErrStateUnavailable`), state mode falls back to history mode before it applies anything.
+There are two ways the indexer can build the projection. The mode is controlled by `--mode` on the CLI (`internal/cli/cmd_index.go:52`) and defaults to `state` since the state tree was introduced. When `main`'s tree has no `state/` subtree at all (`ErrStateUnavailable`), state mode falls back to history mode before it applies anything.
 
 **State mode** reads the materialised `state/` subtree directly. The source `Store.StateTxsSince` (`internal/infra/gitrepo/index_source.go:101-136`) pins the head commit and its state tree, and compares the state-tree hash to the last-recorded one. If they match, the indexer returns early — no transactions were applied. If they differ, it walks the two state trees (`changedTxWalker` in `internal/infra/gitrepo/state_walk.go`), skipping unchanged subtrees by hash, and emits one `CommitTx` per added or modified tx file. The walk is streamed in batches of at most `--batch-docs` documents (default 2,000) or 32 MiB of transaction bytes, each applied in its own SQLite transaction, so neither memory nor the size of a transaction grows with the size of the state. `ledger_index_state` only moves with the last batch: after a crash between batches, the next sync diffs again from the previous state and re-applies the (idempotent) upserts. A document delete writes a `DELETE` transaction to the document's `state/` entry, so the walk sees a modified entry and the indexer marks the row `deleted = 1`; entries that disappear from the state tree are not visited.
 
@@ -112,7 +112,7 @@ Both modes share the same `applyTxs` loop (`internal/app/index/service.go:396-41
 
 ## The watch loop
 
-`ledgerdb index watch` (`internal/cli/cmd_index.go:138-284`) is a foreground process that loops: sync, sleep, sync, sleep, until it is stopped. The loop is `WatchLoop.Run` (`internal/app/index/watch.go:56-99`):
+`ledgerdb index watch` (`internal/cli/cmd_index.go:154-301`) is a foreground process that loops: sync, sleep, sync, sleep, until it is stopped. The loop is `WatchLoop.Run` (`internal/app/index/watch.go:56-99`):
 
 ```go
 for {
@@ -168,10 +168,10 @@ type Observer interface {
 - `ledgerdb_replication_lag_seconds` — gauge computed at scrape time: seconds since the index last caught up with the head it observed (the end of the last successful sync, or process start before the first). It keeps growing while syncs fail.
 - `ledgerdb_index_last_success_timestamp_seconds` — gauge, Unix time of the last successful sync (0 until the first)
 - `ledgerdb_index_unique_violations` — gauge, the keys recorded in `ledger_index_violations` after the last successful sync
-- `ledgerdb_index_sync_duration_seconds` — histogram, observed when every Sync call returns, successful or not (`SyncService.Sync` at `internal/app/index/service.go:52-64`)
-- `ledgerdb_cas_retries_observed_total` — counter; it is registered, but no code path increments it, so it reads 0
+- `ledgerdb_index_sync_duration_seconds` — histogram with buckets from 5 ms to 600 s, observed when every Sync call returns, successful or not (`SyncService.Sync` at `internal/app/index/service.go:52-64`)
+- `ledgerdb_cas_retries_observed_total` — counter, deprecated: always 0, and removed in v0.5.0 (`index watch` writes nothing, so it has no CAS retries to observe)
 
-The endpoint refuses to bind to non-loopback addresses unless `--metrics-allow-public` is set (`assertLoopback` at `metrics.go:209-221`). The default posture matches the rest of LedgerDB: loopback-only by default.
+The endpoint refuses to bind to non-loopback addresses unless `--metrics-allow-public` is set (`assertLoopback` at `metrics.go:215-227`). The default posture matches the rest of LedgerDB: loopback-only by default.
 
 `--audit-log <path>` enables a JSON Lines append-only file (or stdout when `path == "-"`). Implementation at `internal/app/index/audit.go`. Every applied transaction emits one record once its SQLite transaction commits:
 
@@ -181,13 +181,13 @@ The endpoint refuses to bind to non-loopback addresses unless `--metrics-allow-p
 
 The `actor` field is always `index-watch` — the audit log is tied to this command, not the originating writer (which the indexer cannot determine from the tx). A background goroutine flushes the buffered writer on a tick (default 1 second; configurable via `--audit-flush-interval`). The audit logger only fills in `OnTxApplied`; the other observer hooks are deliberate no-ops so the audit file remains a record of *what was applied*, not *how the sync went*.
 
-When both `--metrics-addr` and `--audit-log` are set, the CLI combines them with `NewCombinedObserver` (`internal/app/index/audit.go:184-198`), which fans out callbacks to both. The combine is safe because all observers are required to be non-blocking — they run on the sync loop's goroutine, so a slow observer would delay the next sync.
+When both `--metrics-addr` and `--audit-log` are set, the CLI combines them with `NewCombinedObserver` (`internal/app/index/audit.go:185-199`), which fans out callbacks to both. The combine is safe because all observers are required to be non-blocking — they run on the sync loop's goroutine, so a slow observer would delay the next sync.
 
 ## Sync, fetch, and reset
 
 The error that signals "we lost track of where we are" is `ErrCommitNotFound`: the recorded `last_commit` no longer exists in the git log — typically because the history was rewritten (amend mode does that on every write; in append mode it takes a force-push or a manual rewrite). In state mode a vanished state-tree object is not an error by itself: the sync falls back to the state tree of the recorded commit and fails only when that commit is gone too. `ErrStateUnavailable` means something else — `main`'s tree has no `state/` subtree — and makes state mode fall back to history mode.
 
-The `AllowReset` sync option (`SyncOptions` in `internal/app/index/types.go:119-127`) tells the sync service to handle `ErrCommitNotFound` by wiping the SQLite tables and re-indexing from scratch (`SyncService.syncHistory` at `internal/app/index/service.go:211-231`, `syncState` at `internal/app/index/service.go:299-316`). The CLI sets it automatically when the repository's history mode is `amend` (`internal/cli/cmd_index.go:70`), because amend repositories rewrite history routinely. Append repositories only see this after operator intervention, so there it takes `--auto-rebuild`; the default (no reset) is the safer choice — surface the error (exit code 4) and let the operator decide.
+The `AllowReset` sync option (`SyncOptions` in `internal/app/index/types.go:119-127`) tells the sync service to handle `ErrCommitNotFound` by wiping the SQLite tables and re-indexing from scratch (`SyncService.syncHistory` at `internal/app/index/service.go:211-231`, `syncState` at `internal/app/index/service.go:299-316`). The CLI sets it automatically when the repository's history mode is `amend` (`internal/cli/cmd_index.go:71`), because amend repositories rewrite history routinely. Append repositories only see this after operator intervention, so there it takes `--auto-rebuild`; the default (no reset) is the safer choice — surface the error (exit code 4) and let the operator decide.
 
 ## What the sidecar is and is not
 

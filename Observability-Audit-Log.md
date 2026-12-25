@@ -21,7 +21,7 @@ The implementation is `internal/app/index/audit.go`. It was added in commit 7179
 
 ## Opt-in: `--audit-log`
 
-The flag is declared in `internal/cli/cmd_index.go:278-279`:
+The flag is declared in `internal/cli/cmd_index.go:295-296`:
 
 ```go
 cmd.Flags().StringVar(&auditLogPath, "audit-log", "",
@@ -35,7 +35,7 @@ The default is empty. When empty, no audit logger is constructed and no per-tx c
 Two destination forms are special:
 
 - The literal `-` writes to the command's standard output (`audit.go:72-76`). The watcher's per-pass summaries go there too, so add `--quiet` when piping into another process (`ledgerdb index watch --db index.db --quiet --audit-log - | jq ...`); failures still reach stderr. It is also the way to capture the audit stream in the same supervisor pipeline as the watcher's other output.
-- An empty (or blank) string disables the logger entirely; the CLI never constructs one and the sync service's observer chain never receives an audit observer (`cmd_index.go:210-238`).
+- An empty (or blank) string disables the logger entirely; the CLI never constructs one and the sync service's observer chain never receives an audit observer (`cmd_index.go:227-255`).
 
 Any other value is a filesystem path. The file is opened in append mode so re-running the watcher does not truncate prior records.
 
@@ -74,17 +74,17 @@ The schema is intentionally compact. The keys are short to keep the per-record b
 
 ## Flush semantics
 
-The writer is wrapped in `bufio.NewWriter` (`audit.go:86`), with its default 4 KiB buffer. Records are encoded with `json.Marshal` inside `OnTxApplied` (`audit.go:122-139`), written to the buffer under a mutex, and flushed on the ticker interval set by `Start` (`audit.go:97-119`), whenever the buffer fills, or on `Close` (`audit.go:161-173`).
+The writer is wrapped in `bufio.NewWriter` (`audit.go:86`), with its default 4 KiB buffer. Records are encoded with `json.Marshal` inside `OnTxApplied` (`audit.go:122-139`), written to the buffer under a mutex, and flushed on the ticker interval set by `Start` (`audit.go:97-119`), whenever the buffer fills, or on `Close` (`audit.go:162-174`).
 
 A flush hands the bytes to the operating system; the file is never fsynced. A crash or a `SIGKILL` loses the records buffered since the last flush, which with the default of one second is roughly one second of applied transactions, on the order of tens to low hundreds of records for a workstation-class watcher depending on workload. A power loss can also lose records that were flushed but not yet written back by the operating system.
 
 The tradeoff is explicit. There is no flush per record: an interval of zero falls back to one second, and the smallest window is a short interval such as `10ms`, which adds a `write(2)` syscall per tick. The current default optimizes for the common case where the sidecar's own SQLite WAL is the durability boundary that matters and the audit log is the observability record on top of it. If a deployment's compliance posture treats the audit log as the primary durable record, set a small `--audit-flush-interval`, measure the impact, and keep in mind that the file is not fsynced.
 
-`Close` is safe to call multiple times (`audit.go:161-173`) and is invoked from a deferred close in the CLI (`cmd_index.go:221-223`). The close path stops the ticker, drains the buffer with a final `Flush`, and closes the underlying file if one was opened. On graceful shutdown (`SIGINT` or `SIGTERM` to the watcher, which then exits 0) the buffer is flushed before the process exits; on `SIGKILL` it is not.
+`Close` is safe to call multiple times (`audit.go:162-174`) and is invoked from a deferred close in the CLI (`cmd_index.go:238-240`). The close path stops the ticker, drains the buffer with a final `Flush`, and closes the underlying file if one was opened. On graceful shutdown (`SIGINT` or `SIGTERM` to the watcher, which then exits 0) the buffer is flushed before the process exits; on `SIGKILL` it is not.
 
 ## Applied transactions only
 
-A point worth emphasizing: the audit log records transactions that were *applied* to the sidecar, not sync errors, not retried fetches, not the high-level outcome of a sync pass. The four `Observer` callbacks defined at `internal/app/index/ports.go:89-100` are split such that `OnSyncError`, `OnSyncDuration`, and `OnSyncSuccess` are no-ops on the audit logger (`audit.go:141-150`):
+A point worth emphasizing: the audit log records transactions that were *applied* to the sidecar, not sync errors, not retried fetches, not the high-level outcome of a sync pass. The four `Observer` callbacks defined at `internal/app/index/ports.go:89-100` are split such that `OnSyncError`, `OnSyncDuration`, and `OnSyncSuccess` are no-ops on the audit logger (`audit.go:141-151`):
 
 ```go
 // OnSyncError satisfies Observer. Sync-level errors are surfaced via metrics
@@ -101,7 +101,7 @@ The corollary is that the absence of an audit record for a given `tx_id` is *not
 
 ## Composition with metrics and logs
 
-Metrics and the audit log share one fan-out point: the `Observer` interface and the `CombinedObserver` in `internal/app/index/audit.go:175-222`. When the operator enables both `--metrics-addr` and `--audit-log`, the CLI wires them together:
+Metrics and the audit log share one fan-out point: the `Observer` interface and the `CombinedObserver` in `internal/app/index/audit.go:176-223`. When the operator enables both `--metrics-addr` and `--audit-log`, the CLI wires them together:
 
 ```go
 var observers []indexapp.Observer
@@ -116,9 +116,9 @@ if observer := indexapp.NewCombinedObserver(observers...); observer != nil {
 }
 ```
 
-(`internal/cli/cmd_index.go:229-238`)
+(`internal/cli/cmd_index.go:246-255`)
 
-The `CombinedObserver.OnTxApplied` fans the same event out to every observer in order (`audit.go:200-204`). That means a single tx apply produces exactly one Prometheus counter increment and one audit record, and no log record. The two are decoupled in their backing store but coupled in their event source — they cannot disagree about which transactions occurred, only about whether the operator was capturing them.
+The `CombinedObserver.OnTxApplied` fans the same event out to every observer in order (`audit.go:201-205`). That means a single tx apply produces exactly one Prometheus counter increment and one audit record, and no log record. The two are decoupled in their backing store but coupled in their event source — they cannot disagree about which transactions occurred, only about whether the operator was capturing them.
 
 A worked investigation typically walks the three in order:
 

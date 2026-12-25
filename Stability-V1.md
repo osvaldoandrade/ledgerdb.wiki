@@ -1,6 +1,6 @@
 # Stability: v1.0 Contract
 
-LedgerDB is currently in the **0.3.x** series (the current release is v0.3.1). Some surfaces are already widely used in tests, demos, and downstream prototypes; others are expected to keep evolving. This page is the explicit, contract-style statement of **what v1.0 will freeze** and **what remains free to change** after v1.0. It is the document that every change touching a frozen surface must be reconciled against.
+LedgerDB is currently in the **0.3.x** series (the current release is v0.3.2). Some surfaces are already widely used in tests, demos, and downstream prototypes; others are expected to keep evolving. This page is the explicit, contract-style statement of **what v1.0 will freeze** and **what remains free to change** after v1.0. It is the document that every change touching a frozen surface must be reconciled against.
 
 The page is intentionally narrow. Anything not listed here as frozen should be assumed mutable, and the burden of proof for "but I expected this to be stable" sits with the caller, not with the project.
 
@@ -27,7 +27,7 @@ What v1.0 guarantees:
 - Flag *additions* are allowed and considered non-breaking, provided defaults preserve existing behaviour.
 - The structured payloads printed with `--json` are part of the contract; the default human-readable text output is **not** — it may be reformatted for clarity at any time.
 
-The exit-code taxonomy follows the mapping in `internal/cli/errors.go`: `1` internal, `2` validation, `3` not found, `4` conflict. Scripts that branch on those codes are reading a contracted surface. `doctor` is the exception: its exit code is the health it reports, `0` ok, `1` warn, `2` critical.
+The exit-code taxonomy follows the mapping in `internal/cli/errors.go`: `1` internal, `2` validation, `3` not found, `4` conflict. Scripts that branch on those codes are reading a contracted surface. Since v0.3.2 `2` also covers a payload or patch that is not JSON, a JSON Patch that does not apply, and usage mistakes such as an unknown subcommand or an argument a command does not take, which earlier releases reported with `1` or not at all (the [Storage Contract](Stability-Storage-Contract) has the details). `doctor` is the exception: its exit code is the health it reports, `0` ok, `1` warn, `2` critical. Since v0.3.2 its `remote` check warns for a repository in the amend history mode that has a remote tracking ref, so such a repository reports `warn` (exit `1`) or worse.
 
 The `--json` payloads that consumers already read, the error JSON and the exit codes are frozen now, ahead of v1.0, by the [Storage Contract](Stability-Storage-Contract), and the contract tests in `internal/cli/contract_test.go` fail CI when one of them breaks.
 

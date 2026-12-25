@@ -15,9 +15,11 @@ When LedgerDB deprecates a feature:
    - The name of the deprecated item.
    - The version it will be removed in.
    - The replacement, with a one-line example or a doc link.
-3. The deprecation is documented in the release notes for that version (its section of `CHANGELOG.md`) under a clearly marked **Deprecations** heading.
+
+   A Prometheus metric has no use to warn on: its help text carries the same notice instead.
+3. The deprecation is documented in the release notes for that version (its section of `CHANGELOG.md`) under the **Deprecated** heading.
 4. The warning **persists for at least one full minor release** before removal.
-5. Removal lands in a subsequent minor release, again called out in the release notes under **Removals**, with a link back to the deprecation announcement.
+5. Removal lands in a subsequent minor release, again called out in the release notes, under **Removed**, with a link back to the deprecation announcement.
 
 The minimum lifecycle is therefore three minor releases: introduce replacement and deprecate (N), warn (N+1), remove (N+2). The actual window is often longer for surfaces that have many downstream consumers.
 
@@ -35,6 +37,10 @@ A concrete worked example for a hypothetical flag rename:
 
 The same pattern applies to SDK methods, manifest fields, and command names. CLI commands that are being renamed will accept the old name as a hidden alias during the warning window so existing scripts do not break.
 
+## Current deprecations
+
+v0.3.2 is the first release that deprecates anything, and it deprecates one item: the Prometheus metric `ledgerdb_cas_retries_observed_total` of `index watch`. It is always 0, because `index watch` writes nothing and so has no CAS retries to observe. Metrics are not among the surfaces the [v1.0 Contract](Stability-V1) lists; this one follows the policy all the same. A metric has no use to warn on, so its notice is its help text (`newMetrics` in `internal/app/index/metrics.go`), which says it is deprecated, always 0 and removed in v0.5.0, the first release the policy allows: deprecated in 0.3, kept through 0.4. It never measured anything, so nothing replaces it; the help text names the signal writers already give instead: a writer whose attempts run out exits `4` with `retryable: true`.
+
 ## Suppressing warnings during migration
 
 Deprecation warnings exist to be acted on, not to be permanent log noise. While migrating, callers will be able to suppress them by setting:
@@ -43,7 +49,7 @@ Deprecation warnings exist to be acted on, not to be permanent log noise. While 
 LEDGERDB_SUPPRESS_DEPRECATION_WARNINGS=1
 ```
 
-No release has deprecated anything yet, so v0.3.1 emits no deprecation warnings and does not read this variable. It ships with the first deprecation: when it is truthy (`1`, `true`, `yes`), `slog` deprecation warnings are downgraded to `DEBUG` and will not appear at the default log level. Both the CLI and the public Go SDK will recognise it.
+No release emits a deprecation warning yet: the only deprecation so far, above, is a metric, whose notice is its help text. No release reads this variable either. It ships with the first deprecation that emits a warning: when it is truthy (`1`, `true`, `yes`), `slog` deprecation warnings will be downgraded to `DEBUG` and will not appear at the default log level. Both the CLI and the public Go SDK will recognise it.
 
 This is intended as a **temporary** measure for noisy migrations — for example, a CI pipeline that hits a deprecated flag dozens of times per run. Leaving it set permanently is strongly discouraged: you will not see the next round of deprecations, and you will be caught out at the removal release.
 

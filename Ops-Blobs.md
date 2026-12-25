@@ -1,6 +1,6 @@
 # Operations: Binary Blobs
 
-> **Status:** Design proposal. Tracked under Epic [#6](https://github.com/osvaldoandrade/ledgerdb/issues/6). The CLI verbs and the `$blob` sentinel described below are the planned shape; none of it is implemented in v0.3.1, the current release. `ledgerdb --help` lists no `blob` command, `maintenance gc` accepts only `--prune`, and `collection apply` has no blob quota flags. The `blobs/` tree root proposed below also conflicts with the [Storage Contract](Stability-Storage-Contract), which limits the tree of `refs/heads/main` to `documents` and `state`, so that part of the layout must change before it is built.
+> **Status:** Design proposal. Tracked under Epic [#6](https://github.com/osvaldoandrade/ledgerdb/issues/6). The CLI verbs and the `$blob` sentinel described below are the planned shape; none of it is implemented in v0.3.2, the current release. `ledgerdb --help` lists no `blob` command, `maintenance gc` accepts only `--prune`, and `collection apply` has no blob quota flags. The `blobs/` tree root proposed below also conflicts with the [Storage Contract](Stability-Storage-Contract), which limits the tree of `refs/heads/main` to `documents` and `state`, so that part of the layout must change before it is built.
 
 LedgerDB stores small JSON documents well. It does not store multi-megabyte binary payloads well: stuffing a base64-encoded PDF into a JSON string explodes TxV3 blob size, defeats Git delta compression, and pushes parsing cost onto every reader. This page documents the planned design for first-class binary blob support: an out-of-band content-addressed store layered on `git-lfs`, surfaced through a `$blob` sentinel embedded in TxV3 documents.
 
@@ -110,7 +110,7 @@ The `sha256:` prefix exists for future-proofing (e.g., a `blake3:` migration), b
 
 ## CLI surface
 
-The CLI verbs mirror the existing `ledgerdb doc` family and are grouped under `ledgerdb blob`. All commands take the usual repository-discovery flags. None of these commands or flags exists in v0.3.1; this section is the proposed interface.
+The CLI verbs mirror the existing `ledgerdb doc` family and are grouped under `ledgerdb blob`. All commands take the usual repository-discovery flags. None of these commands or flags exists in v0.3.2; this section is the proposed interface.
 
 ### `ledgerdb blob put <file>`
 
@@ -406,9 +406,9 @@ Append-mode repositories accumulate blob references indefinitely. For a 10-year-
 
 Repositories created before blob support ships have no `blobs/` tree and no LFS configuration. They are unaffected: the engine does not require LFS to be installed when no blob sentinels are present in any document. The first `blob put` triggers the bootstrap.
 
-Releases up to and including v0.3.1 do not reserve `$blob`, so documents written by them carry no sentinels by design. Once blob support ships, the engine treats `$blob` strictly: the key is reserved going forward. Any older document that happens to contain a `$blob` key (extremely unlikely; the prefix was undocumented but never reserved) will then be rejected by writes that attempt to round-trip it.
+Releases up to and including v0.3.2 do not reserve `$blob`, so documents written by them carry no sentinels by design. Once blob support ships, the engine treats `$blob` strictly: the key is reserved going forward. Any older document that happens to contain a `$blob` key (extremely unlikely; the prefix was undocumented but never reserved) will then be rejected by writes that attempt to round-trip it.
 
-Engines without blob support, v0.3.1 included, do not understand the sentinel. They will return the document including the `{"$blob":"..."}` JSON object as opaque data. They cannot dereference; they will not corrupt; they will not enforce quotas. This is a graceful read-only degradation.
+Engines without blob support, v0.3.2 included, do not understand the sentinel. They will return the document including the `{"$blob":"..."}` JSON object as opaque data. They cannot dereference; they will not corrupt; they will not enforce quotas. This is a graceful read-only degradation.
 
 The Go and TypeScript SDKs, and the planned Python SDK, would gain a `BlobClient`:
 

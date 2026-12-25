@@ -54,7 +54,7 @@ For [Run Locally](Get-Started-Run-Locally) you need a Unix-like environment (Lin
 
 For [Run With Sidecar Index](Get-Started-Run-With-Sidecar-Index) you need everything above plus a writable directory for the SQLite file. The sidecar uses `modernc.org/sqlite`, which is pure-Go — no system SQLite required.
 
-For [Run Distributed](Get-Started-Run-Distributed) you need a second machine (or two clones on one machine) and a git remote both can reach. A bare repo hosted on any git server works: GitHub, Gitea, a plain `ssh://` URL into a server with a bare repo, even a shared filesystem path. The `internal/infra/gitrepo/auth.go` module reads `LEDGERDB_GIT_TOKEN`, `GITHUB_TOKEN`, or `GH_TOKEN` for HTTPS auth; when an in-process fetch or push fails to authenticate, LedgerDB retries it once with the system `git`, which uses your credential helpers and SSH setup.
+For [Run Distributed](Get-Started-Run-Distributed) you need a second machine (or two clones on one machine) and a git remote both can reach. A bare repo hosted on any git server works: GitHub, Gitea, a plain `ssh://` URL into a server with a bare repo, even a shared filesystem path. The `internal/infra/gitrepo/auth.go` module reads `LEDGERDB_GIT_TOKEN`, `GITHUB_TOKEN`, or `GH_TOKEN` for HTTPS auth; when an in-process fetch, push or clone fails to authenticate or to agree on SSH algorithms, LedgerDB retries it once with the system `git`, which uses your credential helpers and SSH setup.
 
 For [Run In Docker](Get-Started-Run-In-Docker) you need a working Docker daemon. The repository does not publish an image today, so the page presents a small canonical Dockerfile that builds the CLI into a minimal base. The page assumes basic `docker run` familiarity.
 

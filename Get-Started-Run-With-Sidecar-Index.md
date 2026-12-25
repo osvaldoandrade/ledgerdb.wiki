@@ -92,8 +92,8 @@ The endpoint serves the standard Prometheus text format on `/metrics`. The expor
 - `ledgerdb_replication_lag_seconds` — gauge, seconds since the sidecar last caught up with `main` (the end of the last successful sync, or the start of the process before the first one). It keeps growing while syncs fail.
 - `ledgerdb_index_last_success_timestamp_seconds` — gauge, Unix time of the last successful sync, 0 until the first one.
 - `ledgerdb_index_unique_violations` — gauge, duplicate keys of `unique` index specs recorded in `ledger_index_violations` after the last successful sync.
-- `ledgerdb_index_sync_duration_seconds` — histogram, wall time per sync iteration.
-- `ledgerdb_cas_retries_observed_total` — counter, registered for CAS retries; no code path increments it in this release, so it stays at 0.
+- `ledgerdb_index_sync_duration_seconds` — histogram, wall time per sync iteration, with buckets from 5 ms to 600 s.
+- `ledgerdb_cas_retries_observed_total` — counter, deprecated: always 0, and removed in v0.5.0. `index watch` writes nothing, so it has no CAS retries to observe.
 
 Two safety knobs apply. The literal `--metrics-addr auto` resolves to `127.0.0.1:9090` as a convenience. By default the metrics endpoint refuses to bind to any non-loopback host (`ErrPublicBindRefused` in `internal/app/index/metrics.go`); pass `--metrics-allow-public` to override. The default posture is loopback only unless you say otherwise.
 
@@ -134,7 +134,7 @@ ledgerdb --repo ./ledgerdb.git query explain \
   "SELECT doc_id, payload FROM collection_tasks WHERE json_extract(payload, '\$.status') = 'todo'"
 ```
 
-The output is the SQLite plan, indented by parent-child links. If you see `SCAN collection_tasks` you know the index spec is wrong (or missing) for this query; if you see `SEARCH collection_tasks USING INDEX idx_collection_tasks_status (<expr>=?)` the secondary index from `collections/tasks/indexes.json` is being used. The default `--db` resolves to `<repo>/index.db` when omitted (`resolveSidecarPath` at `internal/cli/cmd_query_explain.go:51`).
+The output is the SQLite plan, indented by parent-child links. If you see `SCAN collection_tasks` you know the index spec is wrong (or missing) for this query; if you see `SEARCH collection_tasks USING INDEX idx_collection_tasks_status (<expr>=?)` the secondary index from `collections/tasks/indexes.json` is being used. The default `--db` resolves to `<repo>/index.db` when omitted (`resolveSidecarPath` at `internal/cli/cmd_query_explain.go:56`).
 
 ### Runtime queries via the SDK
 

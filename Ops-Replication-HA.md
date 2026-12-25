@@ -198,7 +198,7 @@ Minimum metrics to scrape on every replica:
 | `ledgerdb_replication_lag_seconds` | `index watch` (see [Observability Metrics](Observability-Metrics)) | Seconds since the last successful index sync. With `--fetch` (the default) every sync fetches first, so the value also grows while fetches fail; the primary signal for failover readiness. |
 | `git fetch` success/failure counter | systemd / cron exit codes | Detect network or auth regressions before they become lag. |
 | `refs/heads/main` commit hash (gauge / info metric) | `git rev-parse refs/heads/main` | Compare DAG tips across regions without parsing logs. |
-| `ledgerdb doctor --json` checks | Cron + textfile collector (see [Alerts](Ops-Alerts)) | Sidecar lag, stale locks, the manifest and, on clones that run `ledgerdb sync`, ahead/behind `refs/remotes/origin/main`, in one report. |
+| `ledgerdb doctor --json` checks | Cron + textfile collector (see [Alerts](Ops-Alerts)) | Sidecar lag, stale locks, the manifest and, on clones that run `ledgerdb sync`, ahead/behind `refs/remotes/origin/main` (and a warning for such a clone in the amend history mode, where every update of a document origin holds is a sync conflict), in one report. |
 | `ledgerdb integrity verify --deep --fail-on-issues` exit code (daily) | Cron + alerting | Catches silent corruption regardless of lag. |
 | Local disk free on the repo volume | node exporter | Git is append-only; replicas grow with every write, and maintenance only compresses what is there. |
 

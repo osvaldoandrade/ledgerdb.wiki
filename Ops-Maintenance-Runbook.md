@@ -13,7 +13,7 @@ Three facts drive the routine:
 | When | Command | Why |
 | --- | --- | --- |
 | Always | Keep the application resident: Go SDK client, or `ledgerdb serve --stdio --index-db <db>` | Sub-millisecond reads from cached objects. `serve` also runs maintenance on its own when idle and keeps the sidecar at `main`. |
-| Daily | `ledgerdb maintenance run --db <db>` (unless `serve` covers it) | Delta-compresses the packs writes added (and anything loose), expires reflogs, prunes unreachable objects older than two weeks, checkpoints the sidecar. |
+| Daily | `ledgerdb maintenance run --db <db>` (unless `serve` covers it) | Delta-compresses the packs writes added (and anything loose), deletes pack files and indexes left without their counterpart once they are an hour old, expires reflogs, prunes unreachable objects older than two weeks, checkpoints the sidecar. |
 | Daily | `ledgerdb doctor --db <db> --json` → monitoring | Exit 0 ok, 1 warn, 2 critical. |
 | Daily | `ledgerdb integrity verify --incremental --fail-on-issues` | Verifies the documents changed since the last run; exit 4 on any issue. |
 | Daily | `ledgerdb backup -o <file> --include-sidecar --sidecar-path <db>` then `ledgerdb backup verify <file>` | Archive plus proof that it restores and verifies. |
@@ -45,7 +45,7 @@ Use a systemd timer or a Kubernetes CronJob with the same commands if that is ho
 | `stale_locks` | any lock older than 30 s | — | Usually a crashed writer. Writers reclaim abandoned ref locks automatically; delete the file only if the doctor still reports it after a minute. |
 | `manifest` | missing | invalid, inconsistent with the tree, or the format cannot be inferred (collections disagree) | `ledgerdb repair manifest`. It takes the format from the tree. It overwrites a `db.yaml` that contradicts the tree only with `--force`; when collections disagree, pass `--layout` and `--history-mode` with `--force`. |
 | `gc_auto` | `gc.auto` not 0 | — | `git -C <repo> config gc.auto 0`. Automatic gc must not race writers; maintenance is explicit. |
-| `remote` | ahead/behind `origin/main` | — | `ledgerdb sync`. |
+| `remote` | ahead/behind `origin/main`; any amend-mode repository with a remote | — | `ledgerdb sync`. In amend mode sync stops on every update of a document the remote already has: use append mode for a repository that syncs, and resolve a divergence with `ledgerdb sync --on-conflict theirs` or `ours`. |
 | `sidecar` | missing, never synced or behind `main` | unreadable, or indexed from a commit that is unknown or not an ancestor of `main` | `ledgerdb index sync --db <db> --mode state` (`--auto-rebuild` if the indexed commit no longer exists). The sidecar is a projection: when it stays critical, delete it and run `index sync` again. |
 | `maintenance` | the last `maintenance run` failed, or its record cannot be read | — | Read the error (`maintenance.last_error` in `doctor --json`), fix the cause and run `maintenance run` again. A repository where maintenance never ran reports ok. |
 
@@ -82,9 +82,9 @@ Before v0.3.0, the one-year repository measured:
 
 **Writes fail with "repository is busy".** Maintenance, gc or `truncate --yes` holds the exclusive lock. Wait for it to finish; if it hangs, check for a stuck `git` process.
 
-**A read or write fails with "object not found" or "packfile not found" while other processes write.** v0.3.0 could fail this way when a lookup raced a pack compaction in another process, more often on Windows. The object was never lost: compaction publishes the merged pack before it deletes the packs it replaced. Since v0.3.1 a lookup lists the packs again for as long as they keep changing, so upgrade every process that opens the repository. On Windows, a compaction can also leave the `.pack` file of a pack it replaced without its `.idx` when another process held it open. Nothing reads such a file; delete it by hand while no process has the repository open.
+**A read or write fails with "object not found" or "packfile not found" while other processes write.** v0.3.0 could fail this way when a lookup raced a pack compaction in another process, more often on Windows. The object was never lost: compaction publishes the merged pack before it deletes the packs it replaced. Since v0.3.1 a lookup lists the packs again for as long as they keep changing, so upgrade every process that opens the repository. On Windows a file that another process holds open cannot be deleted. Compaction in earlier versions could then leave the `.pack` file of a pack it replaced without its `.idx`; since v0.3.2 it keeps such a pack whole and merges it again later, but it can still leave the `.idx` of a pack whose `.pack` it deleted. No reader uses either file. `maintenance run` deletes both kinds once they are an hour old, leaves a pack that has a `.keep` file alone, and reports the count as `orphan_packs_removed` in its JSON.
 
-**`sync` reports conflicts.** The same document changed locally and on the remote. Nothing is discarded: the local commits are kept under `refs/ledgerdb/conflicts/<timestamp>`, and `main` is unchanged. Decide per workspace:
+**`sync` reports conflicts.** The same document changed locally and on the remote. Nothing is discarded: the local commits are kept under `refs/ledgerdb/conflicts/<timestamp>`, and `main` is unchanged. In an amend-mode repository every update of a document the remote already has conflicts, because amend commits have no parent; the message says so, and a repository that syncs belongs in append mode. Decide per workspace:
 - `ledgerdb sync --on-conflict theirs` keeps the remote version of conflicting documents and replays the rest;
 - `--on-conflict ours` writes the local version on top of the remote head.
 

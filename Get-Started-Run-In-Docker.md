@@ -42,7 +42,7 @@ docker build -t ledgerdb:local .
 
 The image is roughly 25 MB, nearly all of it the stripped binary (21–22 MiB for linux/amd64). The build stage uses the compiler flags of `install.sh` (`CGO_ENABLED=0 go build -trimpath -ldflags "-s -w"`) without its `-X` version stamping, so `ledgerdb version` reports what the Go toolchain recorded from the git checkout: the tag or a pseudo-version, and the commit. Add the `-X` flags from `install.sh` if you want the stamped form. The build needs Go 1.26 or newer, the `go` line of `go.mod`; release binaries are built with Go 1.27.5, hence the `golang:1.27` image. The official `golang` images set `GOTOOLCHAIN=local`, so an older image fails instead of downloading a newer toolchain. The runtime stage is `distroless/static` with the `nonroot` user (UID 65532); the binary needs no shell. Because the container runs as UID 65532, every directory it writes to — the repo for writes and fetches, the sidecar directory for `index watch` — must be writable by that user: `chown` it, or start the container with `--user "$(id -u):$(id -g)"` to run as the owner of the files.
 
-If your remote uses SSH and you rely on the system-git fallback (`pushWithSystemGit` and `fetchWithSystemGit` in `internal/infra/gitrepo/push.go`, which retry a fetch or push that failed to authenticate), swap the runtime base to one that ships `git` and `ssh` (`alpine`, `debian:stable-slim`). The same goes for `--sign`, which creates commits with `git commit-tree -S`. The `distroless/static` base does not have `git`, and both will fail.
+If your remote uses SSH and you rely on the system-git fallback (`pushWithSystemGit` and `fetchWithSystemGit` in `internal/infra/gitrepo/push.go`, and `cloneWithSystemGit` in `internal/infra/gitrepo/clone.go`, which run a fetch, push or clone once more with `git` when the in-process client cannot authenticate or agree on SSH algorithms), swap the runtime base to one that ships `git` and `ssh` (`alpine`, `debian:stable-slim`). The same goes for `--sign`, which creates commits with `git commit-tree -S`. The `distroless/static` base does not have `git`, and both will fail.
 
 ## 3. One-shot CLI in a container
 
@@ -206,7 +206,7 @@ A snapshot/backup strategy that captures both directories captures everything. T
 
 ## 7. Exporting metrics to Prometheus
 
-The metrics endpoint speaks Prometheus text format on `/metrics`. The published collectors are listed in [Run With Sidecar Index](Get-Started-Run-With-Sidecar-Index): `ledgerdb_tx_applied_total`, `ledgerdb_sync_errors_total`, `ledgerdb_replication_lag_seconds`, `ledgerdb_index_last_success_timestamp_seconds`, `ledgerdb_index_unique_violations`, `ledgerdb_index_sync_duration_seconds`, and `ledgerdb_cas_retries_observed_total`. Point a Prometheus scrape at the container:
+The metrics endpoint speaks Prometheus text format on `/metrics`. The published collectors are listed in [Run With Sidecar Index](Get-Started-Run-With-Sidecar-Index): `ledgerdb_tx_applied_total`, `ledgerdb_sync_errors_total`, `ledgerdb_replication_lag_seconds`, `ledgerdb_index_last_success_timestamp_seconds`, `ledgerdb_index_unique_violations`, `ledgerdb_index_sync_duration_seconds`, and `ledgerdb_cas_retries_observed_total` (deprecated, always 0). Point a Prometheus scrape at the container:
 
 ```yaml
 # prometheus.yml fragment

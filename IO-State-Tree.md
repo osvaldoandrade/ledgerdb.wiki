@@ -115,7 +115,7 @@ The fallback is all or nothing: it happens only when the head commit has no `sta
 
 The on-disk path scheme — sharded vs flat, the `DOC_` prefix, the `HEAD` pointer file — is documented in [IO-Git-Object-Layout](IO-Git-Object-Layout). The TxV3 wire shape of each blob inside `state/` is the same shape covered in [IO-TxV3-Format](IO-TxV3-Format). The SQLite sidecar that the indexer writes into is documented in [IO-SQLite-Schema](IO-SQLite-Schema).
 
-The CLI command that drives indexing in a long-running loop (`ledgerdb index watch`), including the metrics and audit-log integrations, is covered in [Operations-and-CLI-Strategy](SDK-CLI-Reference). The Prometheus metrics emitted during sync — `ledgerdb_tx_applied_total`, `ledgerdb_sync_errors_total`, `ledgerdb_replication_lag_seconds`, `ledgerdb_index_sync_duration_seconds`, `ledgerdb_index_last_success_timestamp_seconds`, `ledgerdb_index_unique_violations` and `ledgerdb_cas_retries_observed_total` — are defined in `newMetrics` (`internal/app/index/metrics.go:51-105`).
+The CLI command that drives indexing in a long-running loop (`ledgerdb index watch`), including the metrics and audit-log integrations, is covered in [Operations-and-CLI-Strategy](SDK-CLI-Reference). The Prometheus metrics emitted during sync — `ledgerdb_tx_applied_total`, `ledgerdb_sync_errors_total`, `ledgerdb_replication_lag_seconds`, `ledgerdb_index_sync_duration_seconds`, `ledgerdb_index_last_success_timestamp_seconds`, `ledgerdb_index_unique_violations` and `ledgerdb_cas_retries_observed_total` (deprecated: always 0, removed in v0.5.0; see [Deprecation Policy](Stability-Deprecation)) — are defined in `newMetrics` (`internal/app/index/metrics.go:57-111`).
 
 ## See also
 

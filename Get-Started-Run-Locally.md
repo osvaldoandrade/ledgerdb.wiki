@@ -8,7 +8,7 @@ LedgerDB on a laptop is a single binary (`ledgerdb`) and a directory on disk (th
 
 There are three ways to put `ledgerdb` on your `$PATH`. They all install the same binary; pick the one that fits your machine.
 
-The first is the install script. It fetches the repo at `LEDGERDB_REF` (default `main`; a tag such as `v0.3.1` pins a release), auto-detects the CLI package under `./cmd/`, runs `CGO_ENABLED=0 go build -trimpath` with `-ldflags` that stamp the version, commit and build date into the binary, and installs the result to the first writable directory on `$PATH` (or `$HOME/.local/bin` as a fallback). The full rule set is in `install.sh`; the script needs both `git` and `go` available, and the build needs Go 1.26 or newer.
+The first is the install script. It fetches the repo at `LEDGERDB_REF` (default `main`; a tag such as `v0.3.2` pins a release), auto-detects the CLI package under `./cmd/`, runs `CGO_ENABLED=0 go build -trimpath` with `-ldflags` that stamp the version, commit and build date into the binary, and installs the result to the first writable directory on `$PATH` (or `$HOME/.local/bin` as a fallback). The full rule set is in `install.sh`; the script needs both `git` and `go` available, and the build needs Go 1.26 or newer.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/osvaldoandrade/ledgerdb/main/install.sh | sh
@@ -52,6 +52,8 @@ ledgerdb init \
   --layout sharded \
   --history-mode append
 ```
+
+`init` creates the repository that `--repo` names and takes no arguments: `ledgerdb init ./ledgerdb.git` fails with exit code 2 (`validation`) and creates nothing.
 
 The repo directory now contains a bare git layout (`HEAD`, which points at `refs/heads/main`, `objects/`, `refs/`, `config`) and, next to it, a `db.yaml` with the name, manifest version, layout, history mode and creation time. `init` also sets `gc.auto=0` in `config`, so git never starts a gc on its own while LedgerDB writes. `db.yaml` is not versioned by git: a clone without it detects the layout and history mode from the documents, and `ledgerdb clone` writes one for you. Confirm with `ledgerdb status`:
 
@@ -102,7 +104,7 @@ The `--indexes` flag accepts the bare comma-separated form for simple single-fie
 
 ## 4. Write a document
 
-`ledgerdb doc put <collection> <doc_id>` writes a full snapshot of the document. The payload comes from `--payload` (inline JSON) or `--file` (path to a JSON file).
+`ledgerdb doc put <collection> <doc_id>` writes a full snapshot of the document. The payload comes from `--payload` (inline JSON) or `--file` (path to a JSON file). A payload that is not valid JSON fails with `invalid JSON: …` and exit code 2, and nothing is committed.
 
 ```bash
 ledgerdb --repo ./ledgerdb.git doc put tasks task_0001 \
@@ -140,7 +142,7 @@ ledgerdb --repo ./ledgerdb.git doc patch tasks task_0001 \
 ledgerdb --repo ./ledgerdb.git doc get tasks task_0001
 ```
 
-The patch service is `internal/app/doc/patch_service.go`. It re-reads the current state, applies the patch in memory (`internal/infra/jsonpatch/`), validates the result against the schema when the collection enforces one, and commits the resulting transaction with `Op = patch` and a `ParentHash` pointing at the prior tx. The state tree is updated to the new full snapshot, stored as a `merge` transaction.
+The patch service is `internal/app/doc/patch_service.go`. It re-reads the current state, applies the patch in memory (`internal/infra/jsonpatch/`), validates the result against the schema when the collection enforces one, and commits the resulting transaction with `Op = patch` and a `ParentHash` pointing at the prior tx. The state tree is updated to the new full snapshot, stored as a `merge` transaction. A patch that is not valid JSON, or that does not apply (a `replace` of a missing path, a failed `test`), fails with `invalid JSON: …` or `invalid patch: …` and exit code 2, and nothing is committed.
 
 ## 7. Read the history
 
@@ -255,6 +257,8 @@ The first is `open git repo: repository does not exist` (exit code 1) on any com
 The second is a sync conflict, which only happens when a remote is configured. `ledgerdb push` fails with `remote ahead; sync required` (`ErrSyncConflict` in `internal/domain/errors.go`) when origin has commits that local `main` lacks; a write with auto-sync, or `ledgerdb sync`, fails with `sync conflict: ... changed both locally and remotely` when the same document changed on both sides. Both exit with code `4` (`ExitConflict`). Run `ledgerdb --repo <repo> sync`: it replays local commits on top of the remote and pushes them, and when a document changed on both sides it stops, keeps the local commits under `refs/ledgerdb/conflicts/<timestamp>`, and lets you choose `--on-conflict theirs` or `--on-conflict ours`. [Run Distributed](Get-Started-Run-Distributed) walks through both cases.
 
 The third is a `go build` failure during `install.sh`. The script needs both `git` and `go` on `$PATH` and a Go version recent enough to build the codebase: Go 1.26 or newer, which a Go 1.21 or later `go` command downloads by itself under the default `GOTOOLCHAIN=auto`. If `go install` fails for the same reason, check `go version` and `go env GOTOOLCHAIN`, and upgrade if needed.
+
+A mistake in the command line itself fails before the command runs, with exit code 2 (`validation`): an unknown flag, a wrong number of arguments, an argument a command does not take, or a mistyped command or subcommand, which also gets suggestions when one is close (`ledgerdb doc gte` answers `Did you mean this?` with `get`).
 
 Beyond these, `ledgerdb doctor` is the first health check: it inspects the repository without changing it, prints one line per check, and exits 0, 1 or 2 (ok, warn, critical). `ledgerdb integrity verify --deep` is the diagnostic of last resort. It verifies the hash chain of every document stream, replays every patch, and reports any document whose `state/` snapshot differs from the rebuilt one (`state_mismatch`). The implementation is `internal/app/integrity/verify_service.go`.
 
