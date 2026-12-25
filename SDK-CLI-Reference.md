@@ -1,7 +1,7 @@
-<!-- Generated from the LedgerDB source for v0.3.1 by internal/tools/clidoc. The release workflow republishes this page for every release, so edits made on the wiki are lost: change the command help in internal/cli or internal/tools/clidoc/reference.md.tmpl instead. -->
+<!-- Generated from the LedgerDB source for v0.3.2 by internal/tools/clidoc. The release workflow republishes this page for every release, so edits made on the wiki are lost: change the command help in internal/cli or internal/tools/clidoc/reference.md.tmpl instead. -->
 # SDK CLI Reference
 
-This page lists every command and flag of the `ledgerdb` command-line interface in **v0.3.1**. It is generated from the command definitions in the source each time a version is released, so it says what `ledgerdb <command> --help` says in that version. [Run Locally](Get-Started-Run-Locally) walks through the commands in the order a new repository needs them, and the [Go SDK](SDK-Go-SDK) and [TypeScript SDK](SDK-TypeScript-SDK) run the same operations from a program.
+This page lists every command and flag of the `ledgerdb` command-line interface in **v0.3.2**. It is generated from the command definitions in the source each time a version is released, so it says what `ledgerdb <command> --help` says in that version. [Run Locally](Get-Started-Run-Locally) walks through the commands in the order a new repository needs them, and the [Go SDK](SDK-Go-SDK) and [TypeScript SDK](SDK-TypeScript-SDK) run the same operations from a program.
 
 ## Global flags
 
@@ -29,7 +29,7 @@ Besides the variables of the global flags above, LedgerDB reads these:
 | `LEDGERDB_GIT_TOKEN` | Token for HTTPS remotes, used by `clone`, fetch and push. When it is not set, `GITHUB_TOKEN` and then `GH_TOKEN` are used. |
 | `LEDGERDB_GIT_USERNAME` | User name sent with the token. The default is `x-access-token`. |
 
-When a fetch or push fails to authenticate, LedgerDB runs it again with the `git` command, so git's own credential helpers apply. It never prompts for credentials.
+When a fetch, push or clone fails to authenticate the user or the server, or to agree on SSH algorithms, LedgerDB runs it once more with the `git` command, so git's credential helpers and your SSH configuration, agent and known hosts apply. It never prompts: terminal, GUI and SSH prompts are disabled, so a missing credential fails instead of waiting.
 
 ## Output and exit codes
 
@@ -151,7 +151,7 @@ ledgerdb backup verify <file> [flags]
 
 Clone a LedgerDB repository as a bare repository into path, by default a directory named after the last part of the URL. LedgerDB uses only main: the clone takes refs/heads/main, or the remote's HEAD when it has no main.
 
-git does not version db.yaml, so clone writes it from the format detected in the documents, or with the defaults when there are no documents yet. When the documents do not settle the format, the clone is kept and the command fails, asking for `ledgerdb repair manifest`. Collection definitions (collections/) are not in git either: apply them again in the clone. The git settings are the same as after `ledgerdb init`. HTTPS remotes take their token from LEDGERDB\_GIT\_TOKEN, GITHUB\_TOKEN or GH\_TOKEN.
+git does not version db.yaml, so clone writes it from the format detected in the documents, or with the defaults when there are no documents yet. When the documents do not settle the format, the clone is kept and the command fails, asking for `ledgerdb repair manifest`. Collection definitions (collections/) are not in git either: apply them again in the clone. The git settings are the same as after `ledgerdb init`. HTTPS remotes take their token from LEDGERDB\_GIT\_TOKEN, GITHUB\_TOKEN or GH\_TOKEN. When the in-process client cannot authenticate (an SSH remote that needs your SSH configuration, or credentials only a git credential helper has), clone runs once more with the git command, which never prompts.
 
 ```text
 ledgerdb clone <url> [path] [flags]
@@ -655,7 +655,9 @@ Runs routine repository maintenance while holding the exclusive repository lock 
 2. git reflog expire --expire=90.days.ago --all
 3. git repack: geometric (git >= 2.33, incremental otherwise); with --full,
    one pack of everything reachable plus a cruft pack (git >= 2.37) that
-   keeps recently unreachable objects
+   keeps recently unreachable objects; then pack files and indexes left
+   without their counterpart (no reader uses them) are deleted once they
+   are an hour old
 4. git prune --expire=2.weeks.ago (skipped when nothing is left loose)
 5. git fsck --connectivity-only, with --fsck
 6. SQLite PRAGMA wal_checkpoint(TRUNCATE) and PRAGMA optimize, with --db
@@ -724,10 +726,6 @@ List the migrations already applied, as recorded in db.yaml, and the ones in the
 ```text
 ledgerdb migrate status [flags]
 ```
-
-| Flag | Default | Description |
-|---|---|---|
-| `--json` |  | Emit JSON output |
 
 ### `ledgerdb push`
 
